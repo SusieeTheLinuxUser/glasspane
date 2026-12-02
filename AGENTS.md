@@ -29,7 +29,8 @@ Milestone 1 panel is a native GTK label (simplest). webkit6 is not a dependency 
 
 ## Layout
 
-- `src/main.rs`: layer-shell window, click-through/interactive switching, GlobalShortcuts portal (`ashpd`, `async-io` runtime on the GLib main loop).
+- `src/main.rs`: layer-shell window, mode switching, GlobalShortcuts portal (`ashpd`, `async-io` runtime on the GLib main loop). Two flags drive everything through `Overlay::apply()`: `interactive` (Shift+F2: panel shown, dimmed, takes clicks and keys) and `pinned` (Shift+F3: panel shown as a click-through HUD, no dimming). Panel visible = either flag; input region and keyboard grab = `interactive` only. Escape clears `interactive` only, so closing interactive mode while pinned goes back to the HUD.
+- `src/config.rs`: settings in `$XDG_CONFIG_HOME/glasspane/config.ini` (glib `KeyFile`, atomic save). Holds `[hud] pinned`.
 - `src/game.rs`: game detection from `/proc` + Steam manifests, session time formatting. Unit tests live here.
 - `data/*.desktop`: desktop entry. The portal ties shortcuts to the app ID `io.github.SusieeTheLinuxUser.Glasspane`.
 
@@ -39,7 +40,7 @@ Milestone 1 panel is a native GTK label (simplest). webkit6 is not a dependency 
 - `cargo build --release`, then `install -Dm755 target/release/glasspane ~/.local/bin/glasspane` (the desktop entry runs `glasspane` from `PATH`).
 - `install -Dm644 data/io.github.SusieeTheLinuxUser.Glasspane.desktop ~/.local/share/applications/` so the portal can match the app ID and the launcher shows Glasspane.
 - Run `glasspane` from a Plasma Wayland session (or pick it in the app launcher).
-- First run: KDE asks to confirm the shortcut (default **Shift+F2**). Change it later in System Settings → Shortcuts → Glasspane.
+- First run: KDE asks to confirm the shortcuts (defaults **Shift+F2** interactive panel, **Shift+F3** pin HUD). A newly added shortcut triggers that confirm once more. Change it later in System Settings → Shortcuts → Glasspane.
 - Agents: never launch the overlay on the user's desktop. Build and test headless (`nice -n 19 cargo test`).
 - CI (`.github/workflows/ci.yml`) runs fmt, clippy and tests in an `archlinux` container because Ubuntu 24.04 has no gtk4-layer-shell package. `ci-ok` is the required check.
 
@@ -53,3 +54,5 @@ Milestone 1 panel is a native GTK label (simplest). webkit6 is not a dependency 
 - 2026-12-02: milestone 1 (proof of concept) code done: click-through overlay, Shift+F2 toggles a panel showing "Game · 2h 13m". Not yet tried on a real desktop.
   - Session time = since the game's earliest process started (`/proc/<pid>/stat`), so it survives overlay restarts.
   - Known gaps: only one monitor (the compositor's default output); Escape also closes interactive mode.
+- 2026-12-02: milestone 1 tested live in Deadlock by the user: works.
+- 2026-12-02: milestone 2 pinned HUD: Shift+F3 pins the info box as a click-through HUD (no dimming, all input goes to the game). The pinned state survives restarts.
