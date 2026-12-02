@@ -78,6 +78,10 @@ fn set_input_region(window: &gtk::ApplicationWindow, whole: bool) {
 }
 
 fn build(app: &gtk::Application) {
+    // A second launch re-activates this instance; keep the one overlay we have.
+    if !app.windows().is_empty() {
+        return;
+    }
     if !gtk4_layer_shell::is_supported() {
         eprintln!("glasspane: this compositor has no wlr-layer-shell support (Wayland needed)");
         app.quit();
@@ -113,8 +117,9 @@ fn build(app: &gtk::Application) {
     panel.set_visible(false);
     window.set_child(Some(&panel));
 
-    // The surface exists only after realize; start click-through right away.
-    window.connect_realize(|w| set_input_region(w, false));
+    // The surface exists only after realize (and is recreated if outputs change):
+    // apply the current mode, which starts as click-through.
+    window.connect_realize(|w| set_input_region(w, w.child().is_some_and(|c| c.is_visible())));
     window.present();
 
     let overlay = Rc::new(Overlay {

@@ -36,8 +36,9 @@ Milestone 1 panel is a native GTK label (simplest). webkit6 is not a dependency 
 ## Build and run
 
 - Arch deps: `sudo pacman -S --needed gtk4 gtk4-layer-shell`.
-- `cargo build --release`, then run `target/release/glasspane` from a Plasma Wayland session.
-- Optional but recommended: `install -Dm644 data/io.github.SusieeTheLinuxUser.Glasspane.desktop ~/.local/share/applications/` so the portal can match the app ID.
+- `cargo build --release`, then `install -Dm755 target/release/glasspane ~/.local/bin/glasspane` (the desktop entry runs `glasspane` from `PATH`).
+- `install -Dm644 data/io.github.SusieeTheLinuxUser.Glasspane.desktop ~/.local/share/applications/` so the portal can match the app ID and the launcher shows Glasspane.
+- Run `glasspane` from a Plasma Wayland session (or pick it in the app launcher).
 - First run: KDE asks to confirm the shortcut (default **Shift+F2**). Change it later in System Settings → Shortcuts → Glasspane.
 - Agents: never launch the overlay on the user's desktop. Build and test headless (`nice -n 19 cargo test`).
 - CI (`.github/workflows/ci.yml`) runs fmt, clippy and tests in an `archlinux` container because Ubuntu 24.04 has no gtk4-layer-shell package. `ci-ok` is the required check.
