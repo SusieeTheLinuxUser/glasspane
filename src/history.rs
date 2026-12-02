@@ -39,15 +39,17 @@ impl History {
     }
 
     /// Loads the file; blank or unparsable lines are skipped (a crash may leave
-    /// a torn last line), a missing file means an empty history. Never panics.
+    /// a torn last line, even one cut inside a multibyte game name, so the file
+    /// is read as bytes, not UTF-8 text), a missing file means an empty
+    /// history. Never panics.
     pub fn open(path: PathBuf) -> History {
         let mut sessions = Vec::new();
-        if let Ok(text) = std::fs::read_to_string(&path) {
-            for line in text.lines() {
-                if line.trim().is_empty() {
+        if let Ok(bytes) = std::fs::read(&path) {
+            for line in bytes.split(|b| *b == b'\n') {
+                if line.iter().all(|b| b.is_ascii_whitespace()) {
                     continue;
                 }
-                if let Ok(session) = serde_json::from_str::<Session>(line) {
+                if let Ok(session) = serde_json::from_slice::<Session>(line) {
                     sessions.push(session);
                 }
             }
@@ -64,7 +66,9 @@ impl History {
     /// that started before the last session's end (plus slack for the poll
     /// interval) extends that session: this covers the start time moving when
     /// a launcher process exits, and an overlay restart (the start comes from
-    /// /proc). Anything else starts a new session, so sessions never overlap.
+    /// /proc). Anything else starts a new session whose start is clamped to at
+    /// least the previous session's end, so sessions never overlap (a new
+    /// session starts no earlier than the previous one ended).
     pub fn observe(&mut self, now: i64, game: Option<(&str, Option<u32>, i64)>) {
         let Some((name, app_id, start)) = game else {
             return;
@@ -80,6 +84,12 @@ impl History {
             }
             return;
         }
+        // The game may have switched back and forth, so the reported start can
+        // precede the previous session's end; clamp so sessions never overlap.
+        let start = match self.sessions.last() {
+            Some(last) => start.max(last.end),
+            None => start,
+        };
         self.sessions.push(Session {
             game: name.to_string(),
             app_id,
@@ -113,9 +123,11 @@ impl History {
 // ponytail: the whole file is rewritten on each save — fine for thousands of
 // sessions; switch to append-only if it ever grows huge.
 fn write_sessions(path: &Path, sessions: &[Session]) -> std::io::Result<()> {
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
+    let dir = path
+        .parent()
+        .filter(|d| !d.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(dir)?;
     let mut tmp_name = path.file_name().unwrap_or_default().to_owned();
     tmp_name.push(".tmp");
     let tmp = path.with_file_name(tmp_name);
@@ -127,6 +139,8 @@ fn write_sessions(path: &Path, sessions: &[Session]) -> std::io::Result<()> {
     }
     file.sync_all()?;
     std::fs::rename(&tmp, path)?;
+    // fsync the directory too, so the rename itself survives a power cut.
+    std::fs::File::open(dir)?.sync_all()?;
     Ok(())
 }
 
@@ -274,6 +288,79 @@ mod tests {
         // Missing file = empty history.
         let h3 = History::open(dir.join("missing.jsonl"));
         assert!(h3.sessions.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn open_tolerates_line_with_invalid_utf8() {
+        let dir = temp_dir("utf8");
+        let path = dir.join("sessions.jsonl");
+        // Two valid lines, then a torn line cut inside a multibyte char.
+        let mut bytes = Vec::new();
+        for s in [session("Alpha", 100, 200), session("Beta", 300, 400)] {
+            bytes.extend_from_slice(serde_json::to_string(&s).unwrap().as_bytes());
+            bytes.push(b'\n');
+        }
+        bytes.extend_from_slice(b"{\"game\":\"Caf\xc3");
+        bytes.push(b'\n');
+        std::fs::write(&path, bytes).unwrap();
+        let h = History::open(path);
+        assert_eq!(
+            h.sessions,
+            vec![session("Alpha", 100, 200), session("Beta", 300, 400)]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn observe_clamps_new_session_start_to_previous_end() {
+        let dir = temp_dir("clamp");
+        let mut h = History::open(dir.join("sessions.jsonl"));
+        // Game switches A -> B -> A while both run; starts go backwards.
+        h.observe(200, Some(("A", None, 100)));
+        h.observe(220, Some(("B", None, 150)));
+        h.observe(240, Some(("A", None, 100)));
+        assert_eq!(h.sessions.len(), 3);
+        assert_eq!(
+            (h.sessions[0].start, h.sessions[0].end),
+            (100, 200),
+            "first A session is untouched"
+        );
+        assert_eq!(
+            (
+                h.sessions[1].game.as_str(),
+                h.sessions[1].start,
+                h.sessions[1].end
+            ),
+            ("B", 200, 220),
+            "B starts no earlier than A ended"
+        );
+        assert_eq!(
+            (
+                h.sessions[2].game.as_str(),
+                h.sessions[2].start,
+                h.sessions[2].end
+            ),
+            ("A", 220, 240),
+            "second A starts no earlier than B ended"
+        );
+        // No overlaps: 100..200 plus 220..240.
+        assert_eq!(h.total_between("A", 0, 300), 120);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_failure_keeps_dirty() {
+        let dir = temp_dir("dirty");
+        // A regular file where the parent dir should be: create_dir_all fails,
+        // the error propagates out of write_sessions, and dirty stays true.
+        let blocker = dir.join("blocker");
+        std::fs::write(&blocker, b"not a dir").unwrap();
+        let mut h = History::open(blocker.join("sessions.jsonl"));
+        h.observe(1000, Some(("Deadlock", None, 900)));
+        assert!(h.dirty);
+        h.save_if_dirty();
+        assert!(h.dirty, "a failed save must not clear dirty");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
