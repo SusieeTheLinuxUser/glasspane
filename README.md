@@ -1,0 +1,16 @@
+# Glasspane
+
+An in-game overlay for Linux, in the spirit of Overwolf. Press a hotkey and see-through panels show up on top of your game: stats, notes, timers, guides.
+
+**Status:** early. Nothing to install yet.
+
+## How it works (plan)
+
+- Panels live in a Wayland layer-shell window above the game. Glasspane never injects into the game, so anti-cheat (EAC, BattlEye) has nothing to flag.
+- Clicks pass through to the game until you open the overlay with the hotkey.
+- Panels are small web pages (HTML/JS), so anyone can make one.
+- Written in Rust. KDE Plasma 6 on Wayland is the first target.
+
+## License
+
+MIT
