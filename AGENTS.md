@@ -32,7 +32,7 @@ Milestone 1 panel is a native GTK label (simplest). webkit6 is not a dependency 
 - `src/main.rs`: layer-shell window, mode switching, GlobalShortcuts portal (`ashpd`, `async-io` runtime on the GLib main loop). Two flags drive everything through `Overlay::apply()`: `interactive` (Shift+F2: panel shown, dimmed, takes clicks and keys) and `pinned` (Shift+F3: panel shown as a click-through HUD, no dimming). Panel visible = either flag; input region and keyboard grab = `interactive` only. Escape clears `interactive` only, so closing interactive mode while pinned goes back to the HUD.
 - `src/history.rs`: play sessions in `$XDG_DATA_HOME/glasspane/sessions.jsonl`, one JSON object per line (`game`, `app_id`, `start`, `end` in unix seconds). Saved every 30 s and on exit by an atomic rewrite (`.tmp` + fsync + rename); a torn line is skipped on load. Picked JSON lines over SQLite: no C build (bundled SQLite would be a slow compile), human-readable, and the file stays tiny. The same game that started before the last session's end + 60 s continues that session, so sessions never overlap and totals never double count. `today_start` / `week_start` (Monday) use the local timezone via `glib::DateTime`.
 - `src/config.rs`: settings in `$XDG_CONFIG_HOME/glasspane/config.ini` (glib `KeyFile`, atomic save). Holds `[hud] pinned`.
-- `src/game.rs`: game detection from `/proc` + Steam manifests, session time formatting. Unit tests live here.
+- `src/game.rs`: game detection from `/proc` + Steam manifests, session time formatting, game icon lookup (`steam_icon`: the top-level `<40 hex>.jpg` 32x32 file in `<steam root>/appcache/librarycache/<appid>/`; other art there has fixed names or sits in hex-named subfolders). Unit tests live here.
 - `data/*.desktop`: desktop entry. The portal ties shortcuts to the app ID `io.github.SusieeTheLinuxUser.Glasspane`.
 
 ## Build and run
@@ -58,3 +58,4 @@ Milestone 1 panel is a native GTK label (simplest). webkit6 is not a dependency 
 - 2026-12-02: milestone 1 tested live in Deadlock by the user: works.
 - 2026-12-02: milestone 2 pinned HUD: Shift+F3 pins the info box as a click-through HUD (no dimming, all input goes to the game). The pinned state survives restarts.
 - 2026-12-02: play time history: sessions are tracked every 30 s even while the panel is hidden; the info box shows "Today … · This week …" for the running game.
+- 2026-12-02: nicer info box: game icon (from the Steam library cache) next to the name, "Session …" and "Today … · This week …". The icon is loaded once per game; if Steam has not cached it yet, it shows from the next game launch.
