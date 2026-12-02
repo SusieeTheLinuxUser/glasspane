@@ -60,6 +60,8 @@ struct Overlay {
     icon_uri: RefCell<Option<String>>,
     /// The HTML panel finished loading and is usable.
     web_ready: Cell<bool>,
+    /// The HTML panel failed for good (load error or web process died).
+    web_failed: Cell<bool>,
     /// Interactive: panel shown, dimmed, whole surface takes clicks and keys.
     interactive: Cell<bool>,
     /// Pinned: panel shown but still click-through (never takes clicks or keys).
@@ -179,6 +181,7 @@ impl Overlay {
     /// The HTML panel is unusable for the rest of the run: show the native box again.
     fn web_fallback(&self) {
         self.web_ready.set(false);
+        self.web_failed.set(true);
         self.web_view.set_visible(false);
         self.native.set_visible(true);
     }
@@ -303,6 +306,7 @@ fn build(app: &gtk::Application) {
         icon_app: Cell::new(None),
         icon_uri: RefCell::new(None),
         web_ready: Cell::new(false),
+        web_failed: Cell::new(false),
         interactive: Cell::new(false),
         // A pinned HUD comes back after a restart.
         pinned: Cell::new(config::load_pinned()),
@@ -314,7 +318,8 @@ fn build(app: &gtk::Application) {
     // process dies or the load fails, the native box takes over for the run.
     let o = overlay.clone();
     overlay.web_view.connect_load_changed(move |view, event| {
-        if event == webkit6::LoadEvent::Finished && !o.web_ready.get() {
+        // WebKit also emits Finished right after load-failed; stay on the native box then.
+        if event == webkit6::LoadEvent::Finished && !o.web_ready.get() && !o.web_failed.get() {
             o.web_ready.set(true);
             o.native.set_visible(false);
             view.set_visible(true);
