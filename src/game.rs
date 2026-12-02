@@ -1,6 +1,6 @@
 //! Game detection by scanning /proc. No injection, no game memory access.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 pub struct Game {
     pub name: String,
@@ -137,23 +137,31 @@ fn elapsed_since(starttime_ticks: u64) -> u64 {
     (uptime_secs - started_secs).max(0.0) as u64
 }
 
-fn steam_libraries() -> Vec<PathBuf> {
-    let mut libraries: Vec<PathBuf> = Vec::new();
+/// Steam installation roots: the home-relative candidates (default, symlink,
+/// flatpak), canonicalized and de-duplicated.
+fn steam_roots() -> Vec<PathBuf> {
+    let mut roots: Vec<PathBuf> = Vec::new();
     let Some(home) = std::env::var_os("HOME") else {
-        return libraries;
+        return roots;
     };
     let home = PathBuf::from(home);
-    let roots = [
+    for rel in [
         ".local/share/Steam",
         ".steam/steam",
         ".var/app/com.valvesoftware.Steam/.local/share/Steam",
-    ];
-    for rel in roots {
+    ] {
         let root = home.join(rel);
         let root = std::fs::canonicalize(&root).unwrap_or(root);
-        if libraries.contains(&root) {
-            continue;
+        if !roots.contains(&root) {
+            roots.push(root);
         }
+    }
+    roots
+}
+
+fn steam_libraries() -> Vec<PathBuf> {
+    let mut libraries: Vec<PathBuf> = Vec::new();
+    for root in steam_roots() {
         libraries.push(root.clone());
         let vdf_path = root.join("steamapps").join("libraryfolders.vdf");
         if let Ok(text) = std::fs::read_to_string(vdf_path) {
@@ -166,6 +174,42 @@ fn steam_libraries() -> Vec<PathBuf> {
         }
     }
     libraries
+}
+
+/// Small square game icon from the Steam library cache:
+/// `<root>/appcache/librarycache/<app_id>/<40 hex chars>.jpg`. No fallback to
+/// header.jpg (that is a wide banner, not an icon).
+pub fn steam_icon(app_id: u32) -> Option<PathBuf> {
+    for root in steam_roots() {
+        let dir = root
+            .join("appcache")
+            .join("librarycache")
+            .join(app_id.to_string());
+        if let Some(icon) = find_icon_in(&dir) {
+            return Some(icon);
+        }
+    }
+    None
+}
+
+/// First regular file in `dir` whose name is a library-cache icon; fixed-name
+/// art (header.jpg, logo.png) and 40-hex subdirectories are skipped.
+fn find_icon_in(dir: &Path) -> Option<PathBuf> {
+    for entry in std::fs::read_dir(dir).ok()?.flatten() {
+        let is_file = entry.file_type().map(|t| t.is_file()).unwrap_or(false);
+        if is_file && is_icon_name(&entry.file_name().to_string_lossy()) {
+            return Some(entry.path());
+        }
+    }
+    None
+}
+
+/// A library-cache icon file name: exactly 40 ASCII hex digits + ".jpg".
+fn is_icon_name(name: &str) -> bool {
+    let Some(hex) = name.strip_suffix(".jpg") else {
+        return false;
+    };
+    hex.len() == 40 && hex.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 fn steam_game_name(app_id: u32) -> Option<String> {
@@ -406,5 +450,48 @@ mod tests {
         assert_eq!(format_elapsed(780), "13m");
         assert_eq!(format_elapsed(59), "0m");
         assert_eq!(format_elapsed(3600), "1h 0m");
+    }
+
+    #[test]
+    fn is_icon_name_accepts_library_cache_icon() {
+        assert!(is_icon_name("f6da1420a173324d49bcd470fa3eee781ad0fa5e.jpg"));
+    }
+
+    #[test]
+    fn is_icon_name_rejects_other_files() {
+        assert!(!is_icon_name("header.jpg"));
+        assert!(!is_icon_name("logo.png"));
+        // 39 hex chars: too short.
+        assert!(!is_icon_name("f6da1420a173324d49bcd470fa3eee781ad0fa5.jpg"));
+        // 40 hex chars but not .jpg.
+        assert!(!is_icon_name(
+            "f6da1420a173324d49bcd470fa3eee781ad0fa5e.png"
+        ));
+        // 40 chars but not hex.
+        let not_hex = format!("{}.jpg", "z".repeat(40));
+        assert!(!is_icon_name(&not_hex));
+    }
+
+    #[test]
+    fn find_icon_in_skips_dirs_and_fixed_names() {
+        let dir =
+            std::env::temp_dir().join(format!("glasspane-test-find-icon-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        // A 40-hex-named SUBDIRECTORY must be skipped.
+        std::fs::create_dir_all(dir.join("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.jpg")).unwrap();
+        std::fs::write(dir.join("header.jpg"), b"banner").unwrap();
+        let icon = dir.join("f6da1420a173324d49bcd470fa3eee781ad0fa5e.jpg");
+        std::fs::write(&icon, b"icon").unwrap();
+        assert_eq!(find_icon_in(&dir), Some(icon));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn find_icon_in_missing_dir() {
+        let dir = std::env::temp_dir().join(format!(
+            "glasspane-test-find-icon-missing-{}",
+            std::process::id()
+        ));
+        assert_eq!(find_icon_in(&dir), None);
     }
 }

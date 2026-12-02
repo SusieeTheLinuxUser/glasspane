@@ -28,9 +28,11 @@ window.interactive { background: rgba(0, 0, 0, 0.35); }
   color: #f2f2f7;
   border-radius: 12px;
   padding: 14px 22px;
-  font-size: 18px;
+  font-size: 16px;
 }
 .pinned .panel { background: rgba(20, 20, 28, 0.6); }
+.panel .title { font-weight: bold; font-size: 20px; }
+.panel .dim { opacity: 0.75; font-size: 15px; }
 ";
 
 fn main() -> glib::ExitCode {
@@ -42,7 +44,12 @@ fn main() -> glib::ExitCode {
 struct Overlay {
     window: gtk::ApplicationWindow,
     panel: gtk::Box,
-    label: gtk::Label,
+    icon: gtk::Image,
+    title: gtk::Label,
+    session: gtk::Label,
+    totals: gtk::Label,
+    /// App id whose icon is currently loaded in `icon` (None = not loaded).
+    icon_app: Cell<Option<u32>>,
     /// Interactive: panel shown, dimmed, whole surface takes clicks and keys.
     interactive: Cell<bool>,
     /// Pinned: panel shown but still click-through (never takes clicks or keys).
@@ -81,7 +88,13 @@ impl Overlay {
 
     fn refresh(&self) {
         let Some(g) = detect_and_record(&self.history) else {
-            self.label.set_text("No game detected");
+            self.icon_app.set(None);
+            self.icon.set_visible(false);
+            self.title.set_text("No game detected");
+            self.session.set_text("");
+            self.session.set_visible(false);
+            self.totals.set_text("");
+            self.totals.set_visible(false);
             return;
         };
         let now = unix_now();
@@ -93,14 +106,27 @@ impl Overlay {
                 h.total_between(&g.name, history::week_start(&now_local), now),
             )
         };
-        let text = format!(
-            "{} · {}\nToday {} · This week {}",
-            g.name,
-            game::format_elapsed(g.elapsed_secs),
+        // Reload the icon only when the game changes.
+        if self.icon_app.get() != g.app_id {
+            self.icon_app.set(g.app_id);
+            match g.app_id.and_then(game::steam_icon) {
+                Some(path) => {
+                    self.icon.set_from_file(Some(path));
+                    self.icon.set_visible(true);
+                }
+                None => self.icon.set_visible(false),
+            }
+        }
+        self.title.set_text(&g.name);
+        self.session
+            .set_text(&format!("Session {}", game::format_elapsed(g.elapsed_secs)));
+        self.session.set_visible(true);
+        self.totals.set_text(&format!(
+            "Today {} · This week {}",
             game::format_elapsed(today as u64),
             game::format_elapsed(week as u64),
-        );
-        self.label.set_text(&text);
+        ));
+        self.totals.set_visible(true);
     }
 }
 
@@ -167,20 +193,48 @@ fn build(app: &gtk::Application) {
     }
     window.set_keyboard_mode(KeyboardMode::None);
 
-    let label = gtk::Label::new(None);
+    // Info box: game icon on the left, title/session/totals stacked on the right.
+    let icon = gtk::Image::new();
+    icon.set_pixel_size(48);
+    icon.set_valign(gtk::Align::Center);
+    icon.set_visible(false);
+
+    let title = gtk::Label::new(None);
+    title.add_css_class("title");
+    let session = gtk::Label::new(None);
+    let totals = gtk::Label::new(None);
+    totals.add_css_class("dim");
+    for label in [&title, &session, &totals] {
+        label.set_halign(gtk::Align::Start);
+        label.set_xalign(0.0);
+    }
+
+    let text_box = gtk::Box::new(gtk::Orientation::Vertical, 2);
+    text_box.append(&title);
+    text_box.append(&session);
+    text_box.append(&totals);
+
+    let row = gtk::Box::new(gtk::Orientation::Horizontal, 14);
+    row.append(&icon);
+    row.append(&text_box);
+
     let panel = gtk::Box::new(gtk::Orientation::Vertical, 0);
     panel.add_css_class("panel");
     panel.set_halign(gtk::Align::Center);
     panel.set_valign(gtk::Align::Start);
     panel.set_margin_top(48);
-    panel.append(&label);
+    panel.append(&row);
     panel.set_visible(false);
     window.set_child(Some(&panel));
 
     let overlay = Rc::new(Overlay {
         window,
         panel,
-        label,
+        icon,
+        title,
+        session,
+        totals,
+        icon_app: Cell::new(None),
         interactive: Cell::new(false),
         // A pinned HUD comes back after a restart.
         pinned: Cell::new(config::load_pinned()),
