@@ -26,6 +26,8 @@ pub struct History {
     path: PathBuf,
     sessions: Vec<Session>,
     dirty: bool,
+    /// The file exists but couldn't be read: never save over it this run.
+    read_failed: bool,
 }
 
 impl History {
@@ -41,23 +43,37 @@ impl History {
     /// Loads the file; blank or unparsable lines are skipped (a crash may leave
     /// a torn last line, even one cut inside a multibyte game name, so the file
     /// is read as bytes, not UTF-8 text), a missing file means an empty
-    /// history. Never panics.
+    /// history. Any other read error (permissions, I/O) disables saving for
+    /// this run, so an empty in-memory history never overwrites the real file.
+    /// Never panics.
     pub fn open(path: PathBuf) -> History {
         let mut sessions = Vec::new();
-        if let Ok(bytes) = std::fs::read(&path) {
-            for line in bytes.split(|b| *b == b'\n') {
-                if line.iter().all(|b| b.is_ascii_whitespace()) {
-                    continue;
+        let mut read_failed = false;
+        match std::fs::read(&path) {
+            Ok(bytes) => {
+                for line in bytes.split(|b| *b == b'\n') {
+                    if line.iter().all(|b| b.is_ascii_whitespace()) {
+                        continue;
+                    }
+                    if let Ok(session) = serde_json::from_slice::<Session>(line) {
+                        sessions.push(session);
+                    }
                 }
-                if let Ok(session) = serde_json::from_slice::<Session>(line) {
-                    sessions.push(session);
-                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                eprintln!(
+                    "glasspane: could not read play history {}: {e}; not saving this run",
+                    path.display()
+                );
+                read_failed = true;
             }
         }
         History {
             path,
             sessions,
             dirty: false,
+            read_failed,
         }
     }
 
@@ -110,7 +126,7 @@ impl History {
 
     /// Persists all sessions if anything changed since the last save.
     pub fn save_if_dirty(&mut self) {
-        if !self.dirty {
+        if !self.dirty || self.read_failed {
             return;
         }
         match write_sessions(&self.path, &self.sessions) {
@@ -361,6 +377,21 @@ mod tests {
         assert!(h.dirty);
         h.save_if_dirty();
         assert!(h.dirty, "a failed save must not clear dirty");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unreadable_file_is_never_overwritten() {
+        let dir = temp_dir("unreadable");
+        // A directory at the path: reading fails with an error other than
+        // NotFound, so saving must be skipped instead of replacing it.
+        let path = dir.join("sessions.jsonl");
+        std::fs::create_dir_all(path.join("keep")).unwrap();
+        let mut h = History::open(path.clone());
+        assert!(h.read_failed);
+        h.observe(1000, Some(("Deadlock", None, 900)));
+        h.save_if_dirty();
+        assert!(path.join("keep").is_dir(), "original must be untouched");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
