@@ -25,7 +25,7 @@ Options weighed (2026-12-02):
 - (b) smithay-client-toolkit + own rendering: full control, but we'd write text, layout and input ourselves, and there's no webview to host HTML panels. Too much work for the "panels are web pages" goal.
 - (c) wry/webkit2gtk + gtk3 layer-shell: wry is nice, but it's stuck on GTK3, and the gtk3-rs bindings are unmaintained. A dead end.
 
-Milestone 1 panel is a native GTK label (simplest). webkit6 is not a dependency yet; add it when the first HTML panel lands.
+The info box is an HTML page (`data/panel.html`) in a `webkit6::WebView` since milestone 3. The native GTK box stays as a fallback: it shows until the page finishes loading, and takes over for the rest of the run if the load fails or the web process dies.
 
 ## Layout
 
@@ -34,10 +34,11 @@ Milestone 1 panel is a native GTK label (simplest). webkit6 is not a dependency 
 - `src/config.rs`: settings in `$XDG_CONFIG_HOME/glasspane/config.ini` (glib `KeyFile`, atomic save). Holds `[hud] pinned`.
 - `src/game.rs`: game detection from `/proc` + Steam manifests, session time formatting, game icon lookup (`steam_icon`: the top-level `<40 hex>.jpg` 32x32 file in `<steam root>/appcache/librarycache/<appid>/`; other art there has fixed names or sits in hex-named subfolders). Unit tests live here.
 - `data/*.desktop`: desktop entry. The portal ties shortcuts to the app ID `io.github.SusieeTheLinuxUser.Glasspane`.
+- `src/web.rs` + `data/panel.html`: the HTML info box. Rust pushes a `PanelData` JSON (serde_json, so text is escaped) into `window.glasspane.update()` on every refresh; the page sets text with `textContent` only. Panels are local-only: ephemeral network session, a CSP meta tag (`default-src 'none'`, images only as `data:` URIs, so the Steam icon is base64-inlined), and `decide-policy` blocks every navigation except the initial `about:blank` page and every new window. Keep it that way: no remote URLs in panels.
 
 ## Build and run
 
-- Arch deps: `sudo pacman -S --needed gtk4 gtk4-layer-shell`.
+- Arch deps: `sudo pacman -S --needed gtk4 gtk4-layer-shell webkitgtk-6.0`.
 - `cargo build --release`, then `install -Dm755 target/release/glasspane ~/.local/bin/glasspane` (the desktop entry runs `glasspane` from `PATH`).
 - `install -Dm644 data/io.github.SusieeTheLinuxUser.Glasspane.desktop ~/.local/share/applications/` so the portal can match the app ID and the launcher shows Glasspane.
 - Run `glasspane` from a Plasma Wayland session (or pick it in the app launcher).
@@ -59,3 +60,4 @@ Milestone 1 panel is a native GTK label (simplest). webkit6 is not a dependency 
 - 2026-12-02: milestone 2 pinned HUD: Shift+F3 pins the info box as a click-through HUD (no dimming, all input goes to the game). The pinned state survives restarts.
 - 2026-12-02: play time history: sessions are tracked every 30 s even while the panel is hidden; the info box shows "Today … · This week …" for the running game.
 - 2026-12-02: nicer info box: game icon (from the Steam library cache) next to the name, "Session …" and "Today … · This week …". The icon is loaded once per game; if Steam has not cached it yet, it shows from the next game launch.
+- 2026-12-02: milestone 3 first HTML panel: the info box is rendered by WebKitGTK 6 from a local page fed by Rust, with the native box as fallback. Not yet tried on a real desktop.
