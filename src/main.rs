@@ -4,8 +4,9 @@
 
 mod config;
 mod game;
+mod history;
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use ashpd::desktop::global_shortcuts::{GlobalShortcuts, NewShortcut};
@@ -46,6 +47,8 @@ struct Overlay {
     interactive: Cell<bool>,
     /// Pinned: panel shown but still click-through (never takes clicks or keys).
     pinned: Cell<bool>,
+    /// Play history, updated on every detection and saved every 30 s.
+    history: RefCell<history::History>,
 }
 
 impl Overlay {
@@ -77,12 +80,54 @@ impl Overlay {
     }
 
     fn refresh(&self) {
-        let text = match game::detect() {
-            Some(g) => format!("{} · {}", g.name, game::format_elapsed(g.elapsed_secs)),
-            None => "No game detected".to_string(),
+        let Some(g) = detect_and_record(&self.history) else {
+            self.label.set_text("No game detected");
+            return;
         };
+        let now = unix_now();
+        let now_local = local_date_time(now);
+        let (today, week) = {
+            let h = self.history.borrow();
+            (
+                h.total_between(&g.name, history::today_start(&now_local), now),
+                h.total_between(&g.name, history::week_start(&now_local), now),
+            )
+        };
+        let text = format!(
+            "{} · {}\nToday {} · This week {}",
+            g.name,
+            game::format_elapsed(g.elapsed_secs),
+            game::format_elapsed(today as u64),
+            game::format_elapsed(week as u64),
+        );
         self.label.set_text(&text);
     }
+}
+
+/// Current unix time in seconds.
+fn unix_now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+/// `now` as a DateTime in the local timezone (UTC fallback).
+fn local_date_time(now: i64) -> glib::DateTime {
+    glib::DateTime::from_unix_local(now)
+        .unwrap_or_else(|_| glib::DateTime::from_unix_utc(now).expect("unix time in range"))
+}
+
+/// Detects the running game and records it in the history (start comes from
+/// /proc, so a session survives an overlay restart).
+fn detect_and_record(history: &RefCell<history::History>) -> Option<game::Game> {
+    let g = game::detect()?;
+    let now = unix_now();
+    let start = now - g.elapsed_secs as i64;
+    history
+        .borrow_mut()
+        .observe(now, Some((&g.name, g.app_id, start)));
+    Some(g)
 }
 
 /// `None` = the whole surface takes input; an empty region = fully click-through.
@@ -139,8 +184,15 @@ fn build(app: &gtk::Application) {
         interactive: Cell::new(false),
         // A pinned HUD comes back after a restart.
         pinned: Cell::new(config::load_pinned()),
+        history: RefCell::new(history::History::open_default()),
     });
     overlay.apply();
+
+    // Persist the play history on shutdown.
+    let o = overlay.clone();
+    app.connect_shutdown(move |_| {
+        o.history.borrow_mut().save_if_dirty();
+    });
 
     // The surface exists only after realize (and is recreated if outputs change):
     // re-apply the mode, which starts as click-through (pinned HUDs stay click-through).
@@ -166,6 +218,14 @@ fn build(app: &gtk::Application) {
         if o.interactive.get() || o.pinned.get() {
             o.refresh();
         }
+        glib::ControlFlow::Continue
+    });
+
+    // Track play time even while the panel is hidden; save every 30 s.
+    let o = overlay.clone();
+    glib::timeout_add_seconds_local(30, move || {
+        detect_and_record(&o.history);
+        o.history.borrow_mut().save_if_dirty();
         glib::ControlFlow::Continue
     });
 

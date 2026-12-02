@@ -4,6 +4,8 @@ use std::path::PathBuf;
 
 pub struct Game {
     pub name: String,
+    /// Steam app id when known, None for the non-Steam .exe path.
+    pub app_id: Option<u32>,
     pub elapsed_secs: u64,
 }
 
@@ -36,6 +38,7 @@ pub fn detect() -> Option<Game> {
             .unwrap_or(0);
         return Some(Game {
             name,
+            app_id: Some(app_id),
             elapsed_secs: elapsed_since(earliest),
         });
     }
@@ -47,6 +50,7 @@ pub fn detect() -> Option<Game> {
         .max_by_key(|p| p.rss_pages)?;
     Some(Game {
         name: proc.name.clone(),
+        app_id: None,
         elapsed_secs: elapsed_since(proc.starttime),
     })
 }
