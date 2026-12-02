@@ -1,0 +1,406 @@
+//! Game detection by scanning /proc. No injection, no game memory access.
+
+use std::path::PathBuf;
+
+pub struct Game {
+    pub name: String,
+    pub elapsed_secs: u64,
+}
+
+struct ProcInfo {
+    name: String,
+    app_id: Option<u32>,
+    rss_pages: u64,
+    starttime: u64,
+    is_exe: bool,
+}
+
+/// Scans /proc and returns the currently running game, if any.
+pub fn detect() -> Option<Game> {
+    let procs = scan_procs();
+
+    // Steam games: the largest-RSS process carrying an app id is the game
+    // (launchers, reaper, wineserver are small).
+    let steam = procs
+        .iter()
+        .filter(|p| p.app_id.is_some())
+        .max_by_key(|p| p.rss_pages);
+    if let Some(biggest) = steam {
+        let app_id = biggest.app_id?;
+        let name = steam_game_name(app_id).unwrap_or_else(|| biggest.name.clone());
+        let earliest = procs
+            .iter()
+            .filter(|p| p.app_id == Some(app_id))
+            .map(|p| p.starttime)
+            .min()
+            .unwrap_or(0);
+        return Some(Game {
+            name,
+            elapsed_secs: elapsed_since(earliest),
+        });
+    }
+
+    // Wine/Proton game outside Steam: largest-RSS process whose argv[0] is a .exe.
+    let proc = procs
+        .iter()
+        .filter(|p| p.is_exe)
+        .max_by_key(|p| p.rss_pages)?;
+    Some(Game {
+        name: proc.name.clone(),
+        elapsed_secs: elapsed_since(proc.starttime),
+    })
+}
+
+/// Formats seconds as e.g. "2h 13m", "13m", "0m".
+pub fn format_elapsed(secs: u64) -> String {
+    let hours = secs / 3600;
+    let mins = (secs % 3600) / 60;
+    if hours > 0 {
+        format!("{hours}h {mins}m")
+    } else {
+        format!("{mins}m")
+    }
+}
+
+fn scan_procs() -> Vec<ProcInfo> {
+    let mut out = Vec::new();
+    let entries = match std::fs::read_dir("/proc") {
+        Ok(e) => e,
+        Err(_) => return out,
+    };
+    for entry in entries.flatten() {
+        let file_name = entry.file_name();
+        let file_name = file_name.to_string_lossy();
+        if file_name.parse::<u32>().is_err() {
+            continue;
+        }
+        let dir = entry.path();
+        let Ok(environ) = std::fs::read(dir.join("environ")) else {
+            continue;
+        };
+        let Ok(cmdline) = std::fs::read(dir.join("cmdline")) else {
+            continue;
+        };
+        let Ok(statm) = std::fs::read_to_string(dir.join("statm")) else {
+            continue;
+        };
+        let Ok(stat) = std::fs::read_to_string(dir.join("stat")) else {
+            continue;
+        };
+        let rss_pages = statm
+            .split_whitespace()
+            .nth(1)
+            .and_then(|f| f.parse().ok())
+            .unwrap_or(0);
+        let starttime = stat_starttime(&stat).unwrap_or(0);
+        let name = match process_name(&cmdline) {
+            Some(n) => n,
+            None => match std::fs::read_to_string(dir.join("comm")) {
+                Ok(comm) => comm.trim().to_string(),
+                Err(_) => continue,
+            },
+        };
+        out.push(ProcInfo {
+            name,
+            app_id: steam_app_id(&environ),
+            rss_pages,
+            starttime,
+            is_exe: ends_with_exe(argv0(&cmdline)),
+        });
+    }
+    out
+}
+
+fn argv0(cmdline: &[u8]) -> &[u8] {
+    let end = cmdline
+        .iter()
+        .position(|&b| b == 0)
+        .unwrap_or(cmdline.len());
+    &cmdline[..end]
+}
+
+fn ends_with_exe(argv0: &[u8]) -> bool {
+    argv0.len() >= 4 && argv0[argv0.len() - 4..].eq_ignore_ascii_case(b".exe")
+}
+
+fn elapsed_since(starttime_ticks: u64) -> u64 {
+    let uptime_secs = std::fs::read_to_string("/proc/uptime")
+        .ok()
+        .and_then(|text| text.split_whitespace().next()?.parse::<f64>().ok())
+        .unwrap_or(0.0);
+    // ponytail: USER_HZ hardcoded to 100 (true on x86/arm64); use sysconf(_SC_CLK_TCK) if another arch needs it
+    let started_secs = starttime_ticks as f64 / 100.0;
+    (uptime_secs - started_secs).max(0.0) as u64
+}
+
+fn steam_libraries() -> Vec<PathBuf> {
+    let mut libraries: Vec<PathBuf> = Vec::new();
+    let Some(home) = std::env::var_os("HOME") else {
+        return libraries;
+    };
+    let home = PathBuf::from(home);
+    let roots = [
+        ".local/share/Steam",
+        ".steam/steam",
+        ".var/app/com.valvesoftware.Steam/.local/share/Steam",
+    ];
+    for rel in roots {
+        let root = home.join(rel);
+        let root = std::fs::canonicalize(&root).unwrap_or(root);
+        if libraries.contains(&root) {
+            continue;
+        }
+        libraries.push(root.clone());
+        let vdf_path = root.join("steamapps").join("libraryfolders.vdf");
+        if let Ok(text) = std::fs::read_to_string(vdf_path) {
+            for path in vdf_values(&text, "path") {
+                let lib = std::fs::canonicalize(path).unwrap_or_else(|_| PathBuf::from(path));
+                if !libraries.contains(&lib) {
+                    libraries.push(lib);
+                }
+            }
+        }
+    }
+    libraries
+}
+
+fn steam_game_name(app_id: u32) -> Option<String> {
+    for library in steam_libraries() {
+        let manifest = library
+            .join("steamapps")
+            .join(format!("appmanifest_{app_id}.acf"));
+        if let Ok(text) = std::fs::read_to_string(manifest)
+            && let Some(name) = vdf_values(&text, "name").first()
+        {
+            return Some((*name).to_string());
+        }
+    }
+    None
+}
+
+/// Collects the values of `key` from a Valve KeyValues text: on any line with
+/// exactly two double-quoted tokens whose first token equals `key`
+/// (case-insensitive), the second token is a value.
+fn vdf_values<'a>(text: &'a str, key: &str) -> Vec<&'a str> {
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let tokens = quoted_tokens(line);
+        if tokens.len() == 2 && tokens[0].eq_ignore_ascii_case(key) {
+            out.push(tokens[1]);
+        }
+    }
+    out
+}
+
+fn quoted_tokens(line: &str) -> Vec<&str> {
+    let mut tokens = Vec::new();
+    let mut rest = line;
+    while let Some(start) = rest.find('"') {
+        let after = &rest[start + 1..];
+        match after.find('"') {
+            Some(end) => {
+                tokens.push(&after[..end]);
+                rest = &after[end + 1..];
+            }
+            None => break,
+        }
+    }
+    tokens
+}
+
+/// Reads the Steam app id from a NUL-separated environ block. SteamAppId wins
+/// over STEAM_COMPAT_APP_ID; zero or unparsable values are ignored.
+fn steam_app_id(environ: &[u8]) -> Option<u32> {
+    let mut compat = None;
+    for entry in environ.split(|&b| b == 0) {
+        let entry = String::from_utf8_lossy(entry);
+        let Some((key, value)) = entry.split_once('=') else {
+            continue;
+        };
+        let parsed = value.parse::<u32>().ok().filter(|&id| id != 0);
+        if key == "SteamAppId" {
+            if let Some(id) = parsed {
+                return Some(id);
+            }
+        } else if key == "STEAM_COMPAT_APP_ID" && parsed.is_some() {
+            compat = parsed;
+        }
+    }
+    compat
+}
+
+/// Process name from a NUL-separated cmdline: basename of argv[0] (splitting
+/// on '/' and '\'), with a trailing .exe stripped case-insensitively. None if
+/// argv[0] is empty.
+fn process_name(cmdline: &[u8]) -> Option<String> {
+    let argv0 = argv0(cmdline);
+    if argv0.is_empty() {
+        return None;
+    }
+    let argv0 = String::from_utf8_lossy(argv0);
+    let base = argv0.rsplit(['/', '\\']).next().unwrap_or(&argv0);
+    let name = match base.get(base.len().saturating_sub(4)..) {
+        Some(suffix) if suffix.eq_ignore_ascii_case(".exe") => &base[..base.len() - 4],
+        _ => base,
+    };
+    Some(name.to_string())
+}
+
+/// starttime (field 22) from /proc/<pid>/stat. Fields are parsed after the
+/// LAST ')' because comm may contain spaces and parens; after the ')' the
+/// first field is field 3, so starttime is index 19 of the whitespace split.
+fn stat_starttime(stat: &str) -> Option<u64> {
+    let close = stat.rfind(')')?;
+    stat[close + 1..].split_whitespace().nth(19)?.parse().ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const LIBRARYFOLDERS_VDF: &str = r#"
+"libraryfolders"
+{
+	"0"
+	{
+		"path"		"/home/alice/.local/share/Steam"
+		"label"		""
+		"apps"
+		{
+			"1422450"		"123456789"
+			"440"		"987654321"
+		}
+	}
+	"1"
+	{
+		"path"		"/mnt/games/SteamLibrary"
+		"label"		"Games"
+		"apps"
+		{
+			"730"		"555555555"
+		}
+	}
+}
+"#;
+
+    const APPMANIFEST_1422450_ACF: &str = r#"
+"AppState"
+{
+	"appid"		"1422450"
+	"Universe"		"1"
+	"name"		"Deadlock"
+	"StateFlags"		"4"
+	"UserConfig"
+	{
+		"language"		"english"
+	}
+	"InstalledDepots"
+	{
+		"1422451"
+		{
+			"manifest"		"111222333"
+		}
+	}
+}
+"#;
+
+    #[test]
+    fn vdf_values_libraryfolders() {
+        assert_eq!(
+            vdf_values(LIBRARYFOLDERS_VDF, "path"),
+            vec!["/home/alice/.local/share/Steam", "/mnt/games/SteamLibrary"]
+        );
+    }
+
+    #[test]
+    fn vdf_values_appmanifest_name() {
+        let names = vdf_values(APPMANIFEST_1422450_ACF, "name");
+        assert_eq!(names.first(), Some(&"Deadlock"));
+    }
+
+    #[test]
+    fn steam_app_id_prefers_steam_app_id() {
+        assert_eq!(
+            steam_app_id(b"SteamAppId=123\0STEAM_COMPAT_APP_ID=730\0"),
+            Some(123)
+        );
+    }
+
+    #[test]
+    fn steam_app_id_compat_fallback() {
+        assert_eq!(
+            steam_app_id(b"PATH=/usr/bin\0STEAM_COMPAT_APP_ID=730\0"),
+            Some(730)
+        );
+    }
+
+    #[test]
+    fn steam_app_id_zero_ignored() {
+        assert_eq!(steam_app_id(b"SteamAppId=0\0"), None);
+        assert_eq!(
+            steam_app_id(b"SteamAppId=0\0STEAM_COMPAT_APP_ID=730\0"),
+            Some(730)
+        );
+    }
+
+    #[test]
+    fn steam_app_id_unparsable_or_missing() {
+        assert_eq!(steam_app_id(b"SteamAppId=abc\0"), None);
+        assert_eq!(steam_app_id(b"HOME=/home/alice\0"), None);
+        assert_eq!(steam_app_id(b""), None);
+    }
+
+    #[test]
+    fn process_name_windows_path() {
+        assert_eq!(
+            process_name(b"C:\\Games\\Deadlock\\project8.exe\0--arg\0"),
+            Some("project8".to_string())
+        );
+    }
+
+    #[test]
+    fn process_name_unix_path() {
+        assert_eq!(process_name(b"/usr/bin/foo\0"), Some("foo".to_string()));
+    }
+
+    #[test]
+    fn process_name_exe_suffix_case_insensitive() {
+        assert_eq!(process_name(b"Z:\\x\\Game.EXE"), Some("Game".to_string()));
+    }
+
+    #[test]
+    fn process_name_empty_argv0() {
+        assert_eq!(process_name(b""), None);
+        assert_eq!(process_name(b"\0foo\0"), None);
+    }
+
+    #[test]
+    fn stat_starttime_with_parens_and_spaces_in_comm() {
+        let mut tokens = vec!["S".to_string()];
+        for field in 4..22 {
+            tokens.push(field.to_string());
+        }
+        tokens.push("98765".to_string());
+        let stat = format!("1234 (weird) comm (x)) {}", tokens.join(" "));
+        assert_eq!(stat_starttime(&stat), Some(98765));
+    }
+
+    #[test]
+    fn stat_starttime_plain() {
+        let mut tokens = vec!["S".to_string()];
+        for field in 4..22 {
+            tokens.push(field.to_string());
+        }
+        tokens.push("42".to_string());
+        let stat = format!("7 (bash) {}", tokens.join(" "));
+        assert_eq!(stat_starttime(&stat), Some(42));
+    }
+
+    #[test]
+    fn format_elapsed_examples() {
+        assert_eq!(format_elapsed(7980), "2h 13m");
+        assert_eq!(format_elapsed(780), "13m");
+        assert_eq!(format_elapsed(59), "0m");
+        assert_eq!(format_elapsed(3600), "1h 0m");
+    }
+}
