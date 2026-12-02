@@ -5,6 +5,7 @@
 mod config;
 mod game;
 mod history;
+mod web;
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -13,6 +14,7 @@ use ashpd::desktop::global_shortcuts::{GlobalShortcuts, NewShortcut};
 use futures_util::StreamExt;
 use gtk4::{self as gtk, cairo, gdk, glib, prelude::*};
 use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
+use webkit6::prelude::*;
 
 const APP_ID: &str = "io.github.SusieeTheLinuxUser.Glasspane";
 const SHORTCUT_ID: &str = "toggle";
@@ -44,12 +46,22 @@ fn main() -> glib::ExitCode {
 struct Overlay {
     window: gtk::ApplicationWindow,
     panel: gtk::Box,
+    /// Native fallback box (the "panel" css class lives here now).
+    native: gtk::Box,
+    /// HTML info box; hidden until its page finished loading.
+    web_view: webkit6::WebView,
     icon: gtk::Image,
     title: gtk::Label,
     session: gtk::Label,
     totals: gtk::Label,
     /// App id whose icon is currently loaded in `icon` (None = not loaded).
     icon_app: Cell<Option<u32>>,
+    /// Icon of `icon_app` as a data: URI for the HTML panel.
+    icon_uri: RefCell<Option<String>>,
+    /// The HTML panel finished loading and is usable.
+    web_ready: Cell<bool>,
+    /// The HTML panel failed for good (load error or web process died).
+    web_failed: Cell<bool>,
     /// Interactive: panel shown, dimmed, whole surface takes clicks and keys.
     interactive: Cell<bool>,
     /// Pinned: panel shown but still click-through (never takes clicks or keys).
@@ -72,7 +84,7 @@ impl Overlay {
         } else {
             self.window.remove_css_class("interactive");
         }
-        if pinned && !interactive {
+        if self.pinned_hud() {
             self.window.add_css_class("pinned");
         } else {
             self.window.remove_css_class("pinned");
@@ -87,46 +99,91 @@ impl Overlay {
     }
 
     fn refresh(&self) {
-        let Some(g) = detect_and_record(&self.history) else {
-            self.icon_app.set(None);
-            self.icon.set_visible(false);
-            self.title.set_text("No game detected");
-            self.session.set_text("");
-            self.session.set_visible(false);
-            self.totals.set_text("");
-            self.totals.set_visible(false);
-            return;
-        };
-        let now = unix_now();
-        let now_local = local_date_time(now);
-        let (today, week) = {
-            let h = self.history.borrow();
-            (
-                h.total_between(&g.name, history::today_start(&now_local), now),
-                h.total_between(&g.name, history::week_start(&now_local), now),
-            )
-        };
-        // Reload the icon only when the game changes.
-        if self.icon_app.get() != g.app_id {
-            self.icon_app.set(g.app_id);
-            match g.app_id.and_then(game::steam_icon) {
-                Some(path) => {
-                    self.icon.set_from_file(Some(path));
-                    self.icon.set_visible(true);
+        let data = match detect_and_record(&self.history) {
+            None => {
+                self.icon_app.set(None);
+                self.icon_uri.replace(None);
+                self.icon.set_visible(false);
+                self.title.set_text("No game detected");
+                self.session.set_text("");
+                self.session.set_visible(false);
+                self.totals.set_text("");
+                self.totals.set_visible(false);
+                web::PanelData {
+                    title: "No game detected".to_string(),
+                    session: None,
+                    totals: None,
+                    icon: None,
+                    pinned: self.pinned_hud(),
                 }
-                None => self.icon.set_visible(false),
             }
+            Some(g) => {
+                let now = unix_now();
+                let now_local = local_date_time(now);
+                let (today, week) = {
+                    let h = self.history.borrow();
+                    (
+                        h.total_between(&g.name, history::today_start(&now_local), now),
+                        h.total_between(&g.name, history::week_start(&now_local), now),
+                    )
+                };
+                // Reload the icon only when the game changes.
+                if self.icon_app.get() != g.app_id {
+                    self.icon_app.set(g.app_id);
+                    let path = g.app_id.and_then(game::steam_icon);
+                    self.icon_uri
+                        .replace(path.as_deref().and_then(web::icon_data_uri));
+                    match path {
+                        Some(path) => {
+                            self.icon.set_from_file(Some(path));
+                            self.icon.set_visible(true);
+                        }
+                        None => self.icon.set_visible(false),
+                    }
+                }
+                let session_text = format!("Session {}", game::format_elapsed(g.elapsed_secs));
+                let totals_text = format!(
+                    "Today {} · This week {}",
+                    game::format_elapsed(today as u64),
+                    game::format_elapsed(week as u64),
+                );
+                self.title.set_text(&g.name);
+                self.session.set_text(&session_text);
+                self.session.set_visible(true);
+                self.totals.set_text(&totals_text);
+                self.totals.set_visible(true);
+                web::PanelData {
+                    title: g.name.clone(),
+                    session: Some(session_text),
+                    totals: Some(totals_text),
+                    icon: self.icon_uri.borrow().clone(),
+                    pinned: self.pinned_hud(),
+                }
+            }
+        };
+        if self.web_ready.get() {
+            let script = web::update_script(&data);
+            self.web_view.evaluate_javascript(
+                &script,
+                None,
+                None,
+                None::<&gtk::gio::Cancellable>,
+                |_| {},
+            );
         }
-        self.title.set_text(&g.name);
-        self.session
-            .set_text(&format!("Session {}", game::format_elapsed(g.elapsed_secs)));
-        self.session.set_visible(true);
-        self.totals.set_text(&format!(
-            "Today {} · This week {}",
-            game::format_elapsed(today as u64),
-            game::format_elapsed(week as u64),
-        ));
-        self.totals.set_visible(true);
+    }
+
+    /// Pinned look (lighter box): pinned and not interactive, same as the native css class.
+    fn pinned_hud(&self) -> bool {
+        self.pinned.get() && !self.interactive.get()
+    }
+
+    /// The HTML panel is unusable for the rest of the run: show the native box again.
+    fn web_fallback(&self) {
+        self.web_ready.set(false);
+        self.web_failed.set(true);
+        self.web_view.set_visible(false);
+        self.native.set_visible(true);
     }
 }
 
@@ -218,29 +275,71 @@ fn build(app: &gtk::Application) {
     row.append(&icon);
     row.append(&text_box);
 
+    // Outer box only positions and shows/hides; the "panel" look is either the
+    // native fallback box or the HTML page (webview) beside it.
     let panel = gtk::Box::new(gtk::Orientation::Vertical, 0);
-    panel.add_css_class("panel");
     panel.set_halign(gtk::Align::Center);
     panel.set_valign(gtk::Align::Start);
     panel.set_margin_top(48);
-    panel.append(&row);
+
+    let native = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    native.add_css_class("panel");
+    native.append(&row);
+
+    let web_view = web::new_panel_view();
+    web_view.set_visible(false);
+
+    panel.append(&native);
+    panel.append(&web_view);
     panel.set_visible(false);
     window.set_child(Some(&panel));
 
     let overlay = Rc::new(Overlay {
         window,
         panel,
+        native,
+        web_view,
         icon,
         title,
         session,
         totals,
         icon_app: Cell::new(None),
+        icon_uri: RefCell::new(None),
+        web_ready: Cell::new(false),
+        web_failed: Cell::new(false),
         interactive: Cell::new(false),
         // A pinned HUD comes back after a restart.
         pinned: Cell::new(config::load_pinned()),
         history: RefCell::new(history::History::open_default()),
     });
     overlay.apply();
+
+    // The native box stays until the HTML page finished loading; if the web
+    // process dies or the load fails, the native box takes over for the run.
+    let o = overlay.clone();
+    overlay.web_view.connect_load_changed(move |view, event| {
+        // WebKit also emits Finished right after load-failed; stay on the native box then.
+        if event == webkit6::LoadEvent::Finished && !o.web_ready.get() && !o.web_failed.get() {
+            o.web_ready.set(true);
+            o.native.set_visible(false);
+            view.set_visible(true);
+            // Push the current data once the page can receive it.
+            o.refresh();
+        }
+    });
+    let o = overlay.clone();
+    overlay.web_view.connect_load_failed(move |_, _, uri, err| {
+        eprintln!("glasspane: HTML panel failed, using the native panel: {uri}: {err}");
+        o.web_fallback();
+        true
+    });
+    let o = overlay.clone();
+    overlay.web_view.connect_web_process_terminated(move |_, reason| {
+        eprintln!(
+            "glasspane: HTML panel failed, using the native panel: web process terminated ({reason:?})"
+        );
+        o.web_fallback();
+    });
 
     // Persist the play history on shutdown.
     let o = overlay.clone();

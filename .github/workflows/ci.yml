@@ -15,7 +15,7 @@ jobs:
     container: archlinux:base-devel
     steps:
       - name: Install system deps
-        run: pacman -Syu --noconfirm --needed git rust gtk4 gtk4-layer-shell pkgconf
+        run: pacman -Syu --noconfirm --needed git rust gtk4 gtk4-layer-shell webkitgtk-6.0 pkgconf
       - uses: actions/checkout@v4
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --check
