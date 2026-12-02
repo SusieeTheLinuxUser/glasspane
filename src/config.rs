@@ -6,6 +6,8 @@ use gtk4::glib;
 
 const GROUP: &str = "hud";
 const KEY_PINNED: &str = "pinned";
+const GROUP_DISPLAY: &str = "display";
+const KEY_MONITOR: &str = "monitor";
 
 /// The config file path, honoring XDG_CONFIG_HOME.
 fn config_path() -> PathBuf {
@@ -24,13 +26,31 @@ pub fn save_pinned(pinned: bool) {
     }
 }
 
+/// Loads the KeyFile at `path`; `None` if the file is missing or unreadable.
+fn load(path: &Path) -> Option<glib::KeyFile> {
+    let file = glib::KeyFile::new();
+    file.load_from_file(path, glib::KeyFileFlags::NONE).ok()?;
+    Some(file)
+}
+
 /// `false` if the file is missing, unreadable, or has no valid `pinned` key.
 pub fn load_pinned_from(path: &Path) -> bool {
-    let file = glib::KeyFile::new();
-    match file.load_from_file(path, glib::KeyFileFlags::NONE) {
-        Ok(()) => file.boolean(GROUP, KEY_PINNED).unwrap_or(false),
-        Err(_) => false,
-    }
+    load(path)
+        .and_then(|file| file.boolean(GROUP, KEY_PINNED).ok())
+        .unwrap_or(false)
+}
+
+/// Loads the monitor connector name set by hand in `[display] monitor`
+/// (e.g. "DP-1"); `None` if unset.
+pub fn load_monitor() -> Option<String> {
+    load_monitor_from(&config_path())
+}
+
+/// `None` if the file is missing, unreadable, or the key is empty after trimming.
+fn load_monitor_from(path: &Path) -> Option<String> {
+    let value = load(path)?.string(GROUP_DISPLAY, KEY_MONITOR).ok()?;
+    let trimmed = value.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
 }
 
 /// Writes `pinned` to `path`, creating the parent dir; existing keys are kept.
@@ -123,6 +143,57 @@ mod tests {
         assert!(load_pinned_from(&path));
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(text.contains("# note") && text.contains("title[de]=Deutsch"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn missing_file_monitor_is_none() {
+        let dir = temp_dir("monitor-missing");
+        assert_eq!(load_monitor_from(&dir.join("config.ini")), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn monitor_value_is_read_trimmed() {
+        let dir = temp_dir("monitor-value");
+        let path = dir.join("config.ini");
+        std::fs::write(&path, "[display]\nmonitor = DP-2\n").unwrap();
+        assert_eq!(load_monitor_from(&path).as_deref(), Some("DP-2"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn monitor_empty_is_none() {
+        let dir = temp_dir("monitor-empty");
+        let path = dir.join("config.ini");
+        std::fs::write(&path, "[display]\nmonitor =\n").unwrap();
+        assert_eq!(load_monitor_from(&path), None);
+        std::fs::write(&path, "[display]\nmonitor =   \n").unwrap();
+        assert_eq!(load_monitor_from(&path), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn monitor_and_pinned_coexist() {
+        let dir = temp_dir("monitor-coexist");
+        let path = dir.join("config.ini");
+        std::fs::write(
+            &path,
+            "[hud]\npinned = true\n[display]\nmonitor = HDMI-A-1\n",
+        )
+        .unwrap();
+        assert!(load_pinned_from(&path));
+        assert_eq!(load_monitor_from(&path).as_deref(), Some("HDMI-A-1"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_pinned_keeps_monitor_key() {
+        let dir = temp_dir("monitor-save-keeps");
+        let path = dir.join("config.ini");
+        std::fs::write(&path, "[display]\nmonitor = DP-2\n").unwrap();
+        save_pinned_to(&path, true).unwrap();
+        assert_eq!(load_monitor_from(&path).as_deref(), Some("DP-2"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

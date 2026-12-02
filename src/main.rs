@@ -220,6 +220,28 @@ fn set_input_region(window: &gtk::ApplicationWindow, whole: bool) {
     }
 }
 
+/// Finds the connected monitor whose connector name matches `name` (e.g. "DP-1").
+/// `Err` holds the connected connector names, for the "not found" warning.
+fn find_monitor(name: &str) -> Result<gdk::Monitor, Vec<String>> {
+    let display = gdk::Display::default().expect("no display");
+    let monitors = display.monitors();
+    let mut connected = Vec::new();
+    for i in 0..monitors.n_items() {
+        let Some(monitor) = monitors
+            .item(i)
+            .and_then(|item| item.downcast::<gdk::Monitor>().ok())
+        else {
+            continue;
+        };
+        let connector = monitor.connector().unwrap_or_default();
+        if connector.as_str() == name {
+            return Ok(monitor);
+        }
+        connected.push(connector.to_string());
+    }
+    Err(connected)
+}
+
 fn build(app: &gtk::Application) {
     // A second launch re-activates this instance; keep the one overlay we have.
     if !app.windows().is_empty() {
@@ -351,6 +373,17 @@ fn build(app: &gtk::Application) {
     // re-apply the mode, which starts as click-through (pinned HUDs stay click-through).
     let o = overlay.clone();
     overlay.window.connect_realize(move |_| o.apply());
+
+    // Place the overlay on the monitor named in the config, if any.
+    if let Some(name) = config::load_monitor() {
+        match find_monitor(&name) {
+            Ok(monitor) => overlay.window.set_monitor(Some(&monitor)),
+            Err(connected) => eprintln!(
+                "glasspane: monitor \"{name}\" not found, using the default; connected: {}",
+                connected.join(", ")
+            ),
+        }
+    }
     overlay.window.present();
 
     // Escape leaves interactive mode too, so the keyboard grab is never a trap.
