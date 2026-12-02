@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Glasspane
+Comment=In-game overlay (click-through, no injection)
+Exec=glasspane
+Icon=applications-games
+Categories=Game;Utility;
+Terminal=false

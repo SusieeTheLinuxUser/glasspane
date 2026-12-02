@@ -1,0 +1,13 @@
+[package]
+name = "glasspane"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "An in-game overlay for Linux (Wayland layer-shell, no injection)"
+repository = "https://github.com/SusieeTheLinuxUser/glasspane"
+
+[dependencies]
+gtk4 = { version = "0.11", features = ["v4_12"] }
+gtk4-layer-shell = "0.9"
+ashpd = { version = "0.14", default-features = false, features = ["async-io", "global_shortcuts"] }
+futures-util = "0.3"
