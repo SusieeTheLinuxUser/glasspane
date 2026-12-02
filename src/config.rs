@@ -38,9 +38,15 @@ pub fn save_pinned_to(path: &Path, pinned: bool) -> Result<(), std::io::Error> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    // Load first (ignore errors) so other groups/keys survive the rewrite.
+    // Load first so other groups, keys, comments and translations survive the
+    // rewrite. Only a missing file starts empty; a broken file is left alone.
     let file = glib::KeyFile::new();
-    let _ = file.load_from_file(path, glib::KeyFileFlags::KEEP_COMMENTS);
+    let flags = glib::KeyFileFlags::KEEP_COMMENTS | glib::KeyFileFlags::KEEP_TRANSLATIONS;
+    if let Err(e) = file.load_from_file(path, flags)
+        && !e.matches(glib::FileError::Noent)
+    {
+        return Err(std::io::Error::other(e));
+    }
     file.set_boolean(GROUP, KEY_PINNED, pinned);
     file.save_to_file(path).map_err(std::io::Error::other)
 }
@@ -94,16 +100,29 @@ mod tests {
     }
 
     #[test]
+    fn save_refuses_to_overwrite_broken_file() {
+        let dir = temp_dir("broken");
+        let path = dir.join("config.ini");
+        let garbage = "not a keyfile {{{\n[other]\nfoo = bar\n";
+        std::fs::write(&path, garbage).unwrap();
+        assert!(save_pinned_to(&path, true).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), garbage);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn save_keeps_unrelated_keys() {
         let dir = temp_dir("keeps-keys");
         let path = dir.join("config.ini");
-        std::fs::write(&path, "[other]\nfoo = bar\n").unwrap();
+        std::fs::write(&path, "# note\n[other]\nfoo = bar\ntitle[de] = Deutsch\n").unwrap();
         save_pinned_to(&path, true).unwrap();
         let file = glib::KeyFile::new();
         file.load_from_file(&path, glib::KeyFileFlags::NONE)
             .unwrap();
         assert_eq!(file.string("other", "foo").unwrap(), "bar");
         assert!(load_pinned_from(&path));
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("# note") && text.contains("title[de]=Deutsch"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
