@@ -363,11 +363,25 @@ fn build(app: &gtk::Application) {
         o.web_fallback();
     });
 
-    // Persist the play history on shutdown.
+    // Persist the play history on shutdown, recording the running game first so
+    // the time since the last 30 s poll is not lost.
     let o = overlay.clone();
     app.connect_shutdown(move |_| {
+        detect_and_record(&o.history);
         o.history.borrow_mut().save_if_dirty();
     });
+
+    // GApplication ignores SIGTERM/SIGINT, so a logout or Ctrl+C would kill us
+    // without the shutdown save above. Quit cleanly instead (2 = SIGINT, 15 = SIGTERM).
+    // The handlers stay installed: removing the last one restores the default
+    // action, so a second Ctrl+C would kill us mid-save.
+    for signum in [2, 15] {
+        let app = app.clone();
+        glib_unix::unix_signal_add_local(signum, move || {
+            app.quit();
+            glib::ControlFlow::Continue
+        });
+    }
 
     // The surface exists only after realize (and is recreated if outputs change):
     // re-apply the mode, which starts as click-through (pinned HUDs stay click-through).
