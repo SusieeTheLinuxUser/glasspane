@@ -363,9 +363,11 @@ fn build(app: &gtk::Application) {
         o.web_fallback();
     });
 
-    // Persist the play history on shutdown.
+    // Persist the play history on shutdown, recording the running game first so
+    // the time since the last 30 s poll is not lost.
     let o = overlay.clone();
     app.connect_shutdown(move |_| {
+        detect_and_record(&o.history);
         o.history.borrow_mut().save_if_dirty();
     });
 
