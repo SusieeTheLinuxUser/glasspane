@@ -494,4 +494,95 @@ mod tests {
         ));
         assert_eq!(find_icon_in(&dir), None);
     }
+
+    #[test]
+    fn ends_with_exe_detection() {
+        assert!(ends_with_exe(b"game.exe"));
+        assert!(ends_with_exe(b"GAME.EXE"));
+        assert!(ends_with_exe(b".exe"));
+        assert!(!ends_with_exe(b"exe"));
+        assert!(!ends_with_exe(b".ex"));
+        assert!(!ends_with_exe(b"game.exe.bak"));
+        assert!(!ends_with_exe(b""));
+    }
+
+    #[test]
+    fn argv0_nul_split() {
+        assert_eq!(argv0(b"foo\0bar\0"), &b"foo"[..]);
+        assert_eq!(argv0(b"foobar"), &b"foobar"[..]);
+        assert_eq!(argv0(b""), &b""[..]);
+        assert_eq!(argv0(b"\0x"), &b""[..]);
+    }
+
+    #[test]
+    fn quoted_tokens_parsing() {
+        assert_eq!(quoted_tokens("\"a\" \"b\""), vec!["a", "b"]);
+        // Unterminated quote: tokens before it are kept, the rest is dropped.
+        assert_eq!(quoted_tokens("\"a\" \"b"), vec!["a"]);
+        assert_eq!(quoted_tokens("no quotes here"), Vec::<&str>::new());
+        assert_eq!(quoted_tokens("\"\""), vec![""]);
+    }
+
+    #[test]
+    fn vdf_values_key_match() {
+        let text = "\"NAME\"\t\"Deadlock\"\n\"onlyone\"\n\"a\" \"b\" \"c\"\n\"apps\"\n";
+        // Key match is case-insensitive; 1- or 3-token lines and nested-block
+        // key lines yield nothing.
+        assert_eq!(vdf_values(text, "name"), vec!["Deadlock"]);
+        assert_eq!(vdf_values(text, "Name"), vec!["Deadlock"]);
+        assert_eq!(vdf_values(text, "apps"), Vec::<&str>::new());
+    }
+
+    #[test]
+    fn steam_app_id_priority_and_skips() {
+        // STEAM_COMPAT_APP_ID first: SteamAppId still wins.
+        assert_eq!(
+            steam_app_id(b"STEAM_COMPAT_APP_ID=730\0SteamAppId=123\0"),
+            Some(123)
+        );
+        // A non-UTF8 entry before a valid one does not break parsing.
+        assert_eq!(steam_app_id(b"\xff\xfe\0SteamAppId=123\0"), Some(123));
+        // Entries without '=' are skipped.
+        assert_eq!(
+            steam_app_id(b"JUSTKEY\0STEAM_COMPAT_APP_ID=730\0"),
+            Some(730)
+        );
+        assert_eq!(steam_app_id(b"JUSTKEY"), None);
+    }
+
+    #[test]
+    fn process_name_edge_cases() {
+        // argv0 exactly ".exe" strips to an empty name.
+        assert_eq!(process_name(b".exe"), Some(String::new()));
+        // Multibyte char before ".exe".
+        assert_eq!(
+            process_name("Café.exe".as_bytes()),
+            Some("Café".to_string())
+        );
+        // Short name: no panic when len < 4.
+        assert_eq!(process_name(b"ab"), Some("ab".to_string()));
+    }
+
+    #[test]
+    fn stat_starttime_rejects_bad_input() {
+        // No ')' at all.
+        assert_eq!(stat_starttime("1234 (bash"), None);
+        // Too few fields after ')'.
+        assert_eq!(stat_starttime("1234 (bash) S 1 2"), None);
+        // Non-numeric starttime.
+        let mut tokens = vec!["S".to_string()];
+        for field in 4..22 {
+            tokens.push(field.to_string());
+        }
+        tokens.push("abc".to_string());
+        let stat = format!("1234 (bash) {}", tokens.join(" "));
+        assert_eq!(stat_starttime(&stat), None);
+    }
+
+    #[test]
+    fn format_elapsed_boundaries() {
+        assert_eq!(format_elapsed(0), "0m");
+        assert_eq!(format_elapsed(3599), "59m");
+        assert_eq!(format_elapsed(90000), "25h 0m");
+    }
 }

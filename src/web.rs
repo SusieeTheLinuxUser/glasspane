@@ -135,4 +135,55 @@ mod tests {
         assert!(!html.contains("https://"));
         assert!(!html.contains("innerHTML"));
     }
+
+    #[test]
+    fn icon_data_uri_mime_and_size_cap() {
+        let dir =
+            std::env::temp_dir().join(format!("glasspane-test-{}-icon-cap", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let png = dir.join("icon.png");
+        std::fs::write(&png, b"fake png").unwrap();
+        let uri = icon_data_uri(&png).expect("png icon");
+        assert!(uri.starts_with("data:image/png;base64,"));
+
+        // Unknown extension: no data URI.
+        let gif = dir.join("icon.gif");
+        std::fs::write(&gif, b"fake gif").unwrap();
+        assert!(icon_data_uri(&gif).is_none());
+
+        // Exactly 256 KiB is allowed; one byte more is rejected.
+        let exact = dir.join("exact.png");
+        std::fs::write(&exact, vec![0u8; 256 * 1024]).unwrap();
+        assert!(icon_data_uri(&exact).is_some());
+        let over = dir.join("over.png");
+        std::fs::write(&over, vec![0u8; 256 * 1024 + 1]).unwrap();
+        assert!(icon_data_uri(&over).is_none());
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn update_script_serializes_none_fields_as_null() {
+        let data = PanelData {
+            title: "Game".to_string(),
+            session: None,
+            totals: None,
+            icon: None,
+            pinned: false,
+        };
+        let script = update_script(&data);
+        let json = script
+            .strip_prefix("window.glasspane && window.glasspane.update(")
+            .and_then(|s| s.strip_suffix(");"))
+            .expect("script wrapper");
+        let back: serde_json::Value = serde_json::from_str(json).expect("valid JSON");
+        // Present as null, not left out.
+        for key in ["session", "totals", "icon"] {
+            assert_eq!(back.get(key), Some(&serde_json::Value::Null), "{key}");
+        }
+        assert_eq!(back["title"], "Game");
+        assert_eq!(back["pinned"], false);
+    }
 }
