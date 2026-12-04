@@ -373,9 +373,14 @@ fn build(app: &gtk::Application) {
 
     // GApplication ignores SIGTERM/SIGINT, so a logout or Ctrl+C would kill us
     // without the shutdown save above. Quit cleanly instead (2 = SIGINT, 15 = SIGTERM).
+    // The handlers stay installed: removing the last one restores the default
+    // action, so a second Ctrl+C would kill us mid-save.
     for signum in [2, 15] {
         let app = app.clone();
-        glib_unix::unix_signal_add_local_once(signum, move || app.quit());
+        glib_unix::unix_signal_add_local(signum, move || {
+            app.quit();
+            glib::ControlFlow::Continue
+        });
     }
 
     // The surface exists only after realize (and is recreated if outputs change):
