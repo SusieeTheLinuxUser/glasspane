@@ -196,4 +196,24 @@ mod tests {
         assert_eq!(load_monitor_from(&path).as_deref(), Some("DP-2"));
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn load_pinned_from_rejects_non_boolean_value() {
+        let dir = temp_dir("notabool");
+        let path = dir.join("config.ini");
+        std::fs::write(&path, "[hud]\npinned = notabool\n").unwrap();
+        assert!(!load_pinned_from(&path));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_pinned_to_creates_missing_parent_dirs() {
+        let dir = temp_dir("deep-parents");
+        let path = dir.join("a").join("b").join("config.ini");
+        assert!(!path.parent().unwrap().exists());
+        save_pinned_to(&path, true).unwrap();
+        assert!(path.is_file());
+        assert!(load_pinned_from(&path));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

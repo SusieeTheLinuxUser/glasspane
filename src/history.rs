@@ -475,4 +475,88 @@ mod tests {
         let monday_dt = glib::DateTime::new(&tz, 2026, 11, 30, 8, 0, 0.0).unwrap();
         assert_eq!(week_start(&monday_dt), monday);
     }
+
+    #[test]
+    fn observe_slack_boundary_60_extends_61_starts_new() {
+        let dir = temp_dir("slack-boundary");
+        // start == last.end + 60 still extends the session.
+        let mut h = History::open(dir.join("extend.jsonl"));
+        h.observe(1000, Some(("A", None, 900)));
+        h.observe(2000, Some(("A", None, 1060)));
+        assert_eq!(h.sessions.len(), 1);
+        assert_eq!(h.sessions[0].end, 2000);
+
+        // start == last.end + 61 is a new session.
+        let mut h2 = History::open(dir.join("new.jsonl"));
+        h2.observe(1000, Some(("A", None, 900)));
+        h2.observe(2000, Some(("A", None, 1061)));
+        assert_eq!(h2.sessions.len(), 2);
+        assert_eq!((h2.sessions[1].start, h2.sessions[1].end), (1061, 2000));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_if_dirty_without_changes_writes_nothing() {
+        let dir = temp_dir("save-clean");
+        let path = dir.join("sessions.jsonl");
+        let mut h = History::open(path.clone());
+        // observe(None) on a missing path: not dirty, no file created.
+        h.observe(1000, None);
+        h.save_if_dirty();
+        assert!(!path.exists());
+
+        // An observe that does not move `end` leaves dirty false after a save.
+        h.observe(1000, Some(("A", None, 900)));
+        assert!(h.dirty);
+        h.save_if_dirty();
+        assert!(!h.dirty);
+        h.observe(500, Some(("A", None, 900))); // now <= end: end unchanged
+        assert!(!h.dirty);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn same_game_requires_matching_app_id_presence() {
+        let dir = temp_dir("same-game-appid");
+        let mut h = History::open(dir.join("sessions.jsonl"));
+        h.sessions = vec![
+            Session {
+                game: "A".to_string(),
+                app_id: Some(10),
+                start: 100,
+                end: 200,
+            },
+            Session {
+                game: "B".to_string(),
+                app_id: None,
+                start: 300,
+                end: 500,
+            },
+        ];
+        // Session has Some(app_id), query None with the same name: not the same game.
+        assert_eq!(h.total_between("A", None, 0, 1000), 0);
+        // Session has None, query Some (app id no session has) with the same
+        // name: not the same game.
+        assert_eq!(h.total_between("B", Some(999), 0, 1000), 0);
+        // Matching presence still counts.
+        assert_eq!(h.total_between("A", Some(10), 0, 1000), 100);
+        assert_eq!(h.total_between("B", None, 0, 1000), 200);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn today_and_week_start_in_fixed_offset_zone() {
+        // +01:00 fixed offset: 2026-12-02 00:30 +01:00 == 2026-12-01 23:30 UTC.
+        let tz = glib::TimeZone::from_offset(3600);
+        let now = glib::DateTime::new(&tz, 2026, 12, 2, 0, 30, 0.0).unwrap();
+        assert_eq!(now.to_unix(), 1796167800); // 2026-12-01 23:30 UTC
+        // That zone's midnight of Dec 2 is 2026-12-01 23:00 UTC (1796166000),
+        // not UTC's midnight of Dec 1 (1796083200).
+        assert_eq!(today_start(&now), 1796166000);
+        assert_ne!(today_start(&now), 1796083200);
+        // Wednesday 2026-12-02: the week started Monday 2026-11-30, midnight +01:00
+        // == 2026-11-29 23:00 UTC.
+        assert_eq!(now.day_of_week(), 3);
+        assert_eq!(week_start(&now), 1795993200);
+    }
 }
