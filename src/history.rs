@@ -90,7 +90,7 @@ impl History {
             return;
         };
         if let Some(last) = self.sessions.last_mut()
-            && last.game == name
+            && same_game(last, name, app_id)
             && start <= last.end.saturating_add(SAME_SESSION_SLACK_SECS)
         {
             let end = last.end.max(now);
@@ -115,11 +115,12 @@ impl History {
         self.dirty = true;
     }
 
-    /// Total seconds of `game` played within [from, to], clipped at both ends.
-    pub fn total_between(&self, game: &str, from: i64, to: i64) -> i64 {
+    /// Total seconds of this game played within [from, to], clipped at both
+    /// ends. Steam games are matched by app id; other games are matched by name.
+    pub fn total_between(&self, game: &str, app_id: Option<u32>, from: i64, to: i64) -> i64 {
         self.sessions
             .iter()
-            .filter(|s| s.game == game)
+            .filter(|s| same_game(s, game, app_id))
             .map(|s| s.end.min(to).saturating_sub(s.start.max(from)).max(0))
             .fold(0, i64::saturating_add)
     }
@@ -133,6 +134,14 @@ impl History {
             Ok(()) => self.dirty = false,
             Err(e) => eprintln!("glasspane: could not save play history: {e}"),
         }
+    }
+}
+
+fn same_game(session: &Session, name: &str, app_id: Option<u32>) -> bool {
+    match (session.app_id, app_id) {
+        (Some(existing), Some(current)) => existing == current,
+        (None, None) => session.game == name,
+        _ => false,
     }
 }
 
@@ -249,6 +258,17 @@ mod tests {
     }
 
     #[test]
+    fn same_name_steam_apps_start_separate_sessions() {
+        let dir = temp_dir("same-name-apps");
+        let mut h = History::open(dir.join("sessions.jsonl"));
+        h.observe(100, Some(("Shared Name", Some(10), 90)));
+        h.observe(200, Some(("Shared Name", Some(20), 150)));
+
+        assert_eq!(h.sessions.len(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn total_between_clips_and_filters() {
         let dir = temp_dir("total");
         let mut h = History::open(dir.join("sessions.jsonl"));
@@ -258,12 +278,36 @@ mod tests {
             session("B", 0, 1000),
         ];
         // Overlap clipped at both ends: [100,200]∩[150,350] + [300,500]∩[150,350].
-        assert_eq!(h.total_between("A", 150, 350), 100);
+        assert_eq!(h.total_between("A", None, 150, 350), 100);
         // Sessions fully outside contribute 0.
-        assert_eq!(h.total_between("A", 600, 700), 0);
+        assert_eq!(h.total_between("A", None, 600, 700), 0);
         // Other games are ignored.
-        assert_eq!(h.total_between("B", 250, 350), 100);
-        assert_eq!(h.total_between("A", 0, 1000), 300);
+        assert_eq!(h.total_between("B", None, 250, 350), 100);
+        assert_eq!(h.total_between("A", None, 0, 1000), 300);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn total_between_separates_same_name_steam_apps() {
+        let dir = temp_dir("same-name-app-totals");
+        let mut h = History::open(dir.join("sessions.jsonl"));
+        h.sessions = vec![
+            Session {
+                game: "Shared Name".to_string(),
+                app_id: Some(10),
+                start: 100,
+                end: 200,
+            },
+            Session {
+                game: "Shared Name".to_string(),
+                app_id: Some(20),
+                start: 300,
+                end: 500,
+            },
+        ];
+
+        assert_eq!(h.total_between("Shared Name", Some(10), 0, 1000), 100);
+        assert_eq!(h.total_between("Shared Name", Some(20), 0, 1000), 200);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -272,7 +316,7 @@ mod tests {
         let dir = temp_dir("extreme-timestamps");
         let mut h = History::open(dir.join("sessions.jsonl"));
         h.sessions = vec![session("A", i64::MIN, 0), session("A", 0, i64::MAX)];
-        assert_eq!(h.total_between("A", i64::MIN, i64::MAX), i64::MAX);
+        assert_eq!(h.total_between("A", None, i64::MIN, i64::MAX), i64::MAX);
 
         h.sessions = vec![session("A", 0, i64::MAX)];
         h.observe(i64::MAX, Some(("A", None, i64::MAX - 100)));
@@ -374,7 +418,7 @@ mod tests {
             "second A starts no earlier than B ended"
         );
         // No overlaps: 100..200 plus 220..240.
-        assert_eq!(h.total_between("A", 0, 300), 120);
+        assert_eq!(h.total_between("A", None, 0, 300), 120);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
