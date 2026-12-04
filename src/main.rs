@@ -123,8 +123,8 @@ impl Overlay {
                 let (today, week) = {
                     let h = self.history.borrow();
                     (
-                        h.total_between(&g.name, history::today_start(&now_local), now),
-                        h.total_between(&g.name, history::week_start(&now_local), now),
+                        h.total_between(&g.name, g.app_id, history::today_start(&now_local), now),
+                        h.total_between(&g.name, g.app_id, history::week_start(&now_local), now),
                     )
                 };
                 // Reload the icon only when the game changes.
