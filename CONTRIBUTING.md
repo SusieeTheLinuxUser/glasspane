@@ -23,7 +23,7 @@ CI (`.github/workflows/ci.yml`) runs `cargo fmt --check`, `cargo clippy --all-ta
 
 ## Branches
 
-`dev` is the default branch. Branch from `dev` and open your PRs into `dev`. `main` is prod: releases are a PR from `dev` into `main`. Please don't open PRs into `main`.
+`dev` is the default branch. Branch from `dev` and open your PRs into `dev`. `main` is prod: releases are a PR from `dev` into `main`. Please don't open other PRs into `main`.
 
 ## Commits
 
