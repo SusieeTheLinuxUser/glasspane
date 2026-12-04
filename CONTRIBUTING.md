@@ -7,7 +7,7 @@ Glasspane is an in-game overlay for Linux: press a hotkey and see-through panels
 On Arch, install the system dependencies first:
 
 ```sh
-sudo pacman -S --needed gtk4 gtk4-layer-shell webkitgtk-6.0
+sudo pacman -S --needed rust pkgconf gtk4 gtk4-layer-shell webkitgtk-6.0
 ```
 
 Then build the project and run the same checks CI runs:
@@ -19,7 +19,7 @@ cargo clippy --all-targets -- -D warnings
 cargo test
 ```
 
-CI (`.github/workflows/ci.yml`) runs `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` and `cargo test` in an Arch Linux container on every push and pull request. The `ci-ok` check must pass before a PR can merge.
+CI (`.github/workflows/ci.yml`) runs `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` and `cargo test` in an Arch Linux container on every pull request and every push to `dev` or `main`. The `ci-ok` check must pass before a PR can merge.
 
 ## Branches
 
