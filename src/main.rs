@@ -369,6 +369,13 @@ fn build(app: &gtk::Application) {
         o.history.borrow_mut().save_if_dirty();
     });
 
+    // GApplication ignores SIGTERM/SIGINT, so a logout or Ctrl+C would kill us
+    // without the shutdown save above. Quit cleanly instead (2 = SIGINT, 15 = SIGTERM).
+    for signum in [2, 15] {
+        let app = app.clone();
+        glib_unix::unix_signal_add_local_once(signum, move || app.quit());
+    }
+
     // The surface exists only after realize (and is recreated if outputs change):
     // re-apply the mode, which starts as click-through (pinned HUDs stay click-through).
     let o = overlay.clone();
