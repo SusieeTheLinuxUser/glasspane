@@ -91,7 +91,7 @@ impl History {
         };
         if let Some(last) = self.sessions.last_mut()
             && last.game == name
-            && start <= last.end + SAME_SESSION_SLACK_SECS
+            && start <= last.end.saturating_add(SAME_SESSION_SLACK_SECS)
         {
             let end = last.end.max(now);
             if end != last.end {
@@ -120,8 +120,8 @@ impl History {
         self.sessions
             .iter()
             .filter(|s| s.game == game)
-            .map(|s| (s.end.min(to) - s.start.max(from)).max(0))
-            .sum()
+            .map(|s| s.end.min(to).saturating_sub(s.start.max(from)).max(0))
+            .fold(0, i64::saturating_add)
     }
 
     /// Persists all sessions if anything changed since the last save.
@@ -264,6 +264,19 @@ mod tests {
         // Other games are ignored.
         assert_eq!(h.total_between("B", 250, 350), 100);
         assert_eq!(h.total_between("A", 0, 1000), 300);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn extreme_timestamps_do_not_overflow() {
+        let dir = temp_dir("extreme-timestamps");
+        let mut h = History::open(dir.join("sessions.jsonl"));
+        h.sessions = vec![session("A", i64::MIN, 0), session("A", 0, i64::MAX)];
+        assert_eq!(h.total_between("A", i64::MIN, i64::MAX), i64::MAX);
+
+        h.sessions = vec![session("A", 0, i64::MAX)];
+        h.observe(i64::MAX, Some(("A", None, i64::MAX - 100)));
+        assert_eq!(h.sessions.len(), 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
