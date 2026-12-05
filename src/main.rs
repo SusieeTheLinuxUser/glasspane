@@ -446,13 +446,13 @@ fn build(app: &gtk::Application) {
         };
         match listen_for_shortcut(dispatch).await {
             Err(e) => eprintln!("glasspane: global shortcut portal failed: {e}"),
-            Ok(()) => eprintln!("glasspane: global shortcut portal closed the session"),
+            Ok(reason) => eprintln!("glasspane: global shortcut portal {reason}"),
         }
         app.quit();
     });
 }
 
-async fn listen_for_shortcut(on_shortcut: impl Fn(&str)) -> ashpd::Result<()> {
+async fn listen_for_shortcut(on_shortcut: impl Fn(&str)) -> ashpd::Result<&'static str> {
     // Host (non-Flatpak) apps must tell the portal who they are; KDE keys shortcuts by app ID.
     if let Err(e) = ashpd::register_host_app(APP_ID.parse()?).await {
         eprintln!("glasspane: could not register app ID with the portal (continuing): {e}");
@@ -469,9 +469,20 @@ async fn listen_for_shortcut(on_shortcut: impl Fn(&str)) -> ashpd::Result<()> {
         .bind_shortcuts(&session, &shortcuts, None, Default::default())
         .await?
         .response()?;
-    let mut activated = portal.receive_activated().await?;
-    while let Some(event) = activated.next().await {
-        on_shortcut(event.shortcut_id());
+    let activated = portal.receive_activated().await?;
+    let closed = session.receive_closed().await?;
+    futures_util::pin_mut!(activated, closed);
+    // Returns why listening stopped: the portal closed the session, or the
+    // activation stream ended (e.g. the D-Bus connection went away).
+    loop {
+        match futures_util::future::select(activated.next(), closed.next()).await {
+            futures_util::future::Either::Left((Some(event), _)) => {
+                on_shortcut(event.shortcut_id())
+            }
+            futures_util::future::Either::Left((None, _)) => {
+                return Ok("activation stream ended");
+            }
+            futures_util::future::Either::Right(_) => return Ok("closed the session"),
+        }
     }
-    Ok(())
 }
