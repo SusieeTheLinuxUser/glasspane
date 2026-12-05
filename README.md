@@ -13,4 +13,4 @@ An in-game overlay for Linux, in the spirit of Overwolf. Press a hotkey and see-
 
 ## License
 
-MIT
+MIT, see [LICENSE](LICENSE).
