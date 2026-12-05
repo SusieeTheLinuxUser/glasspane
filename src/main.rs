@@ -444,10 +444,11 @@ fn build(app: &gtk::Application) {
             }
             _ => {}
         };
-        if let Err(e) = listen_for_shortcut(dispatch).await {
-            eprintln!("glasspane: global shortcut portal failed: {e}");
-            app.quit();
+        match listen_for_shortcut(dispatch).await {
+            Err(e) => eprintln!("glasspane: global shortcut portal failed: {e}"),
+            Ok(()) => eprintln!("glasspane: global shortcut portal closed the session"),
         }
+        app.quit();
     });
 }
 
