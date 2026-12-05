@@ -110,7 +110,8 @@ impl History {
             game: name.to_string(),
             app_id,
             start,
-            end: now,
+            // A backwards clock step must never store an inverted session.
+            end: now.max(start),
         });
         self.dirty = true;
     }
@@ -419,6 +420,26 @@ mod tests {
         );
         // No overlaps: 100..200 plus 220..240.
         assert_eq!(h.total_between("A", None, 0, 300), 120);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn observe_clock_step_back_never_overlaps() {
+        let dir = temp_dir("clock-step-back");
+        let mut h = History::open(dir.join("sessions.jsonl"));
+        // The clock steps backwards between polls.
+        h.observe(1000, Some(("A", None, 900)));
+        h.observe(900, Some(("B", None, 850)));
+        h.observe(950, Some(("C", None, 940)));
+        assert!(
+            h.sessions.iter().all(|s| s.end >= s.start),
+            "no inverted session: {:?}",
+            h.sessions
+        );
+        let total = h.total_between("A", None, 0, 2000)
+            + h.total_between("B", None, 0, 2000)
+            + h.total_between("C", None, 0, 2000);
+        assert!(total <= 100, "no double counting, got {total}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

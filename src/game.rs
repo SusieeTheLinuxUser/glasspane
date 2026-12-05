@@ -88,9 +88,12 @@ fn scan_procs() -> Vec<ProcInfo> {
         let Ok(statm) = std::fs::read_to_string(dir.join("statm")) else {
             continue;
         };
-        let Ok(stat) = std::fs::read_to_string(dir.join("stat")) else {
+        // comm is truncated to 15 bytes by the kernel, so a non-ASCII exe name
+        // can be cut mid-character; read raw bytes and convert lossily.
+        let Ok(stat) = std::fs::read(dir.join("stat")) else {
             continue;
         };
+        let stat = String::from_utf8_lossy(&stat);
         let rss_pages = statm
             .split_whitespace()
             .nth(1)
@@ -99,8 +102,8 @@ fn scan_procs() -> Vec<ProcInfo> {
         let starttime = stat_starttime(&stat).unwrap_or(0);
         let name = match process_name(&cmdline) {
             Some(n) => n,
-            None => match std::fs::read_to_string(dir.join("comm")) {
-                Ok(comm) => comm.trim().to_string(),
+            None => match std::fs::read(dir.join("comm")) {
+                Ok(comm) => String::from_utf8_lossy(&comm).trim().to_string(),
                 Err(_) => continue,
             },
         };
@@ -442,6 +445,23 @@ mod tests {
         tokens.push("42".to_string());
         let stat = format!("7 (bash) {}", tokens.join(" "));
         assert_eq!(stat_starttime(&stat), Some(42));
+    }
+
+    #[test]
+    fn stat_starttime_tolerates_invalid_utf8_in_comm() {
+        // comm is cut to 15 bytes by the kernel, so a non-ASCII exe name (here
+        // ゲーム名 truncated mid-character) is not valid UTF-8; the lossy
+        // conversion must still parse field 22 after the last ')'.
+        let mut tokens = vec!["S".to_string()];
+        for field in 4..22 {
+            tokens.push(field.to_string());
+        }
+        tokens.push("4242".to_string());
+        let mut bytes = b"1234 (\xe3\x82\xb2\xe3\x83\xbc\xe3\x83\xa0\xe5\x90\x8d\xe5)".to_vec();
+        bytes.push(b' ');
+        bytes.extend_from_slice(tokens.join(" ").as_bytes());
+        let stat = String::from_utf8_lossy(&bytes);
+        assert_eq!(stat_starttime(&stat), Some(4242));
     }
 
     #[test]
