@@ -482,7 +482,10 @@ async fn listen_for_shortcut(on_shortcut: impl Fn(&str)) -> ashpd::Result<&'stat
             futures_util::future::Either::Left((None, _)) => {
                 return Ok("activation stream ended");
             }
-            futures_util::future::Either::Right(_) => return Ok("closed the session"),
+            futures_util::future::Either::Right((Some(_), _)) => return Ok("closed the session"),
+            futures_util::future::Either::Right((None, _)) => {
+                return Ok("session signal stream ended");
+            }
         }
     }
 }
