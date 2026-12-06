@@ -23,6 +23,26 @@ pub fn update_script(data: &PanelData) -> String {
     )
 }
 
+/// One refresh of the gear panel, serialized to the gear page as JSON.
+#[derive(serde::Serialize)]
+pub struct GearData {
+    /// false: no usable status file, the page shows "Rig Hub not running".
+    pub running: bool,
+    /// Compact headset battery ("75%", "" when unknown).
+    pub panel: String,
+    /// (label, value) rows from Rig Hub's status file.
+    pub rows: Vec<(String, String)>,
+    pub pinned: bool,
+}
+
+/// JS snippet that pushes `data` into `window.gear.update` on the gear page.
+pub fn gear_update_script(data: &GearData) -> String {
+    format!(
+        "window.gear && window.gear.update({});",
+        serde_json::to_string(data).expect("GearData serializes")
+    )
+}
+
 /// A small icon file as a `data:` URI for the page's <img> (256 KiB cap).
 pub fn icon_data_uri(path: &Path) -> Option<String> {
     const MAX_BYTES: u64 = 256 * 1024;
@@ -41,9 +61,36 @@ pub fn icon_data_uri(path: &Path) -> Option<String> {
     ))
 }
 
-/// The WebView hosting data/panel.html. Ephemeral network session, transparent
-/// background, and the page may never navigate anywhere but its initial load.
+/// The HTML info box (data/panel.html).
 pub fn new_panel_view() -> webkit6::WebView {
+    new_view(include_str!("../data/panel.html"), 440, 110)
+}
+
+/// The gear panel (data/gear.html): Rig Hub's status rows under the info box.
+/// Starts at the "not running" height; `refresh_gear` resizes it to the content.
+pub fn new_gear_view() -> webkit6::WebView {
+    new_view(
+        include_str!("../data/gear.html"),
+        300,
+        gear_view_height(false, 0),
+    )
+}
+
+/// Height of the gear view for a payload, matching data/gear.html's CSS:
+/// 20 px padding + 18 px header + 4 px margin, then 18 px per row (16 px for the
+/// "Rig Hub not running" line). Capped so a huge row list cannot cover the screen.
+pub fn gear_view_height(running: bool, rows: usize) -> i32 {
+    const PAD_HEAD_MARGIN: i32 = 20 + 18 + 4;
+    const ROW: i32 = 18;
+    const OFF: i32 = 16;
+    const MAX: i32 = 480;
+    let body = if running { rows as i32 * ROW } else { OFF };
+    (PAD_HEAD_MARGIN + body).min(MAX)
+}
+
+/// The WebView hosting a panel page. Ephemeral network session, transparent
+/// background, and the page may never navigate anywhere but its initial load.
+fn new_view(html: &str, width: i32, height: i32) -> webkit6::WebView {
     let settings = webkit6::Settings::new();
     settings.set_enable_javascript(true);
     settings.set_enable_developer_extras(false);
@@ -81,9 +128,9 @@ pub fn new_panel_view() -> webkit6::WebView {
         true
     });
 
-    view.load_html(include_str!("../data/panel.html"), None);
+    view.load_html(html, None);
     // ponytail: fixed size; measure document height via JS if panels grow.
-    view.set_size_request(440, 110);
+    view.set_size_request(width, height);
     view
 }
 
@@ -185,5 +232,72 @@ mod tests {
         }
         assert_eq!(back["title"], "Game");
         assert_eq!(back["pinned"], false);
+    }
+
+    #[test]
+    fn gear_update_script_pushes_rows_and_escapes() {
+        let data = GearData {
+            running: true,
+            panel: "75%".to_string(),
+            rows: vec![
+                (
+                    "Headset </script>".to_string(),
+                    "75% \"quoted\"".to_string(),
+                ),
+                ("Liquid".to_string(), "42.5 °C".to_string()),
+            ],
+            pinned: true,
+        };
+        let script = gear_update_script(&data);
+        let json = script
+            .strip_prefix("window.gear && window.gear.update(")
+            .and_then(|s| s.strip_suffix(");"))
+            .expect("script wrapper");
+        let back: serde_json::Value = serde_json::from_str(json).expect("valid JSON");
+        assert_eq!(back["running"], true);
+        assert_eq!(back["panel"], "75%");
+        assert_eq!(back["pinned"], true);
+        assert_eq!(back["rows"][0][0], "Headset </script>");
+        assert_eq!(back["rows"][0][1], "75% \"quoted\"");
+        assert_eq!(back["rows"][1], serde_json::json!(["Liquid", "42.5 °C"]));
+    }
+
+    #[test]
+    fn gear_update_script_not_running() {
+        let data = GearData {
+            running: false,
+            panel: String::new(),
+            rows: Vec::new(),
+            pinned: false,
+        };
+        let script = gear_update_script(&data);
+        let json = script
+            .strip_prefix("window.gear && window.gear.update(")
+            .and_then(|s| s.strip_suffix(");"))
+            .expect("script wrapper");
+        let back: serde_json::Value = serde_json::from_str(json).expect("valid JSON");
+        assert_eq!(back["running"], false);
+        assert_eq!(back["rows"], serde_json::json!([]));
+    }
+
+    #[test]
+    fn gear_view_height_matches_css() {
+        assert_eq!(gear_view_height(false, 0), 58);
+        assert_eq!(gear_view_height(true, 7), 168);
+        assert_eq!(gear_view_height(true, 8), 186);
+        // capped, not unbounded
+        assert_eq!(gear_view_height(true, 1000), 480);
+    }
+
+    #[test]
+    fn gear_html_is_self_contained() {
+        let html = include_str!("../data/gear.html");
+        assert!(html.contains(
+            "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'\">"
+        ));
+        assert!(html.contains("Rig Hub not running"));
+        assert!(!html.contains("http://"));
+        assert!(!html.contains("https://"));
+        assert!(!html.contains("innerHTML"));
     }
 }
