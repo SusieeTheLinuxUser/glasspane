@@ -67,8 +67,25 @@ pub fn new_panel_view() -> webkit6::WebView {
 }
 
 /// The gear panel (data/gear.html): Rig Hub's status rows under the info box.
+/// Starts at the "not running" height; `refresh_gear` resizes it to the content.
 pub fn new_gear_view() -> webkit6::WebView {
-    new_view(include_str!("../data/gear.html"), 300, 188)
+    new_view(
+        include_str!("../data/gear.html"),
+        300,
+        gear_view_height(false, 0),
+    )
+}
+
+/// Height of the gear view for a payload, matching data/gear.html's CSS:
+/// 20 px padding + 18 px header + 4 px margin, then 18 px per row (16 px for the
+/// "Rig Hub not running" line). Capped so a huge row list cannot cover the screen.
+pub fn gear_view_height(running: bool, rows: usize) -> i32 {
+    const PAD_HEAD_MARGIN: i32 = 20 + 18 + 4;
+    const ROW: i32 = 18;
+    const OFF: i32 = 16;
+    const MAX: i32 = 480;
+    let body = if running { rows as i32 * ROW } else { OFF };
+    (PAD_HEAD_MARGIN + body).min(MAX)
 }
 
 /// The WebView hosting a panel page. Ephemeral network session, transparent
@@ -261,6 +278,15 @@ mod tests {
         let back: serde_json::Value = serde_json::from_str(json).expect("valid JSON");
         assert_eq!(back["running"], false);
         assert_eq!(back["rows"], serde_json::json!([]));
+    }
+
+    #[test]
+    fn gear_view_height_matches_css() {
+        assert_eq!(gear_view_height(false, 0), 58);
+        assert_eq!(gear_view_height(true, 7), 168);
+        assert_eq!(gear_view_height(true, 8), 186);
+        // capped, not unbounded
+        assert_eq!(gear_view_height(true, 1000), 480);
     }
 
     #[test]

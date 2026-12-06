@@ -71,6 +71,8 @@ struct Overlay {
     gear_failed: Cell<bool>,
     /// Last gear payload pushed to the page, to skip no-change pushes.
     gear_last: RefCell<Option<String>>,
+    /// Current gear view height, so the view is only resized when rows change.
+    gear_height: Cell<i32>,
     /// Interactive: panel shown, dimmed, whole surface takes clicks and keys.
     interactive: Cell<bool>,
     /// Pinned: panel shown but still click-through (never takes clicks or keys).
@@ -197,6 +199,13 @@ impl Overlay {
             rows: status.map_or_else(Vec::new, |s| s.rows),
             pinned: self.pinned_hud(),
         };
+        // The view is fixed-width and grows/shrinks with the rows, so added
+        // rows (another battery, say) are never clipped.
+        let height = web::gear_view_height(data.running, data.rows.len());
+        if self.gear_height.get() != height {
+            self.gear_height.set(height);
+            self.gear_view.set_size_request(300, height);
+        }
         let script = web::gear_update_script(&data);
         if self.gear_last.borrow().as_deref() == Some(script.as_str()) {
             return;
@@ -376,6 +385,7 @@ fn build(app: &gtk::Application) {
         gear_ready: Cell::new(false),
         gear_failed: Cell::new(false),
         gear_last: RefCell::new(None),
+        gear_height: Cell::new(web::gear_view_height(false, 0)),
         interactive: Cell::new(false),
         // A pinned HUD comes back after a restart.
         pinned: Cell::new(config::load_pinned()),

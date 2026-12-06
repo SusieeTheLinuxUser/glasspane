@@ -6,7 +6,7 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
-/// A status file older than this is only trusted while a rig-hub process is
+/// A status file at least this old is only trusted while a rig-hub process is
 /// alive: Rig Hub rewrites the file only when the values change, so an idle
 /// Rig Hub can leave an older (but still current) file behind.
 const STALE_AFTER: Duration = Duration::from_secs(10);
@@ -92,19 +92,29 @@ pub fn read(path: &Path) -> Option<GearStatus> {
 /// `read` with `now` for the staleness check and `alive` for the process check,
 /// so tests can supply both.
 fn read_with(path: &Path, now: SystemTime, alive: impl FnOnce() -> bool) -> Option<GearStatus> {
+    use std::io::Read;
     let meta = std::fs::metadata(path).ok()?;
     // Not a regular file (a FIFO would block the read) or too big: not ours.
     if !meta.is_file() || meta.len() > MAX_BYTES {
         return None;
     }
-    let text = std::fs::read_to_string(path).ok()?;
+    // Cap the read itself: the file could grow between the metadata check and here.
+    let mut text = String::new();
+    std::fs::File::open(path)
+        .ok()?
+        .take(MAX_BYTES + 1)
+        .read_to_string(&mut text)
+        .ok()?;
+    if text.len() > MAX_BYTES as usize {
+        return None;
+    }
     let status = parse(&text)?;
     // An mtime in the future (clock step) counts as fresh, not as stale.
     let fresh = meta
         .modified()
         .ok()
         .and_then(|m| now.duration_since(m).ok())
-        .is_none_or(|age| age <= STALE_AFTER);
+        .is_none_or(|age| age < STALE_AFTER);
     if fresh || alive() { Some(status) } else { None }
 }
 
@@ -258,6 +268,29 @@ mod tests {
         // ...but a live rig-hub process makes the same old file count again
         let s = read_with(&path, SystemTime::now(), || true).expect("alive");
         assert_eq!(s.rows.len(), 7);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn read_staleness_boundary_is_strict() {
+        let dir = temp_dir("read-boundary");
+        let path = dir.join("rig-hub-status.json");
+        std::fs::write(&path, FULL).unwrap();
+        let mtime = SystemTime::now() - Duration::from_secs(3600);
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(mtime)
+            .unwrap();
+        // One second below the threshold: fresh. Exactly at it: stale.
+        assert!(
+            read_with(&path, mtime + STALE_AFTER - Duration::from_secs(1), || {
+                false
+            })
+            .is_some()
+        );
+        assert!(read_with(&path, mtime + STALE_AFTER, || false).is_none());
         std::fs::remove_dir_all(&dir).ok();
     }
 
