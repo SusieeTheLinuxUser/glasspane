@@ -93,7 +93,8 @@ pub fn read(path: &Path) -> Option<GearStatus> {
 /// so tests can supply both.
 fn read_with(path: &Path, now: SystemTime, alive: impl FnOnce() -> bool) -> Option<GearStatus> {
     let meta = std::fs::metadata(path).ok()?;
-    if meta.len() > MAX_BYTES {
+    // Not a regular file (a FIFO would block the read) or too big: not ours.
+    if !meta.is_file() || meta.len() > MAX_BYTES {
         return None;
     }
     let text = std::fs::read_to_string(path).ok()?;
@@ -273,6 +274,29 @@ mod tests {
         let big = dir.join("big.json");
         std::fs::write(&big, vec![b' '; (MAX_BYTES + 1) as usize]).unwrap();
         assert!(read_with(&big, now, || true).is_none());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn read_rejects_non_regular_files() {
+        let dir = temp_dir("read-nonregular");
+        // A directory at the status path is not a status file.
+        let sub = dir.join("rig-hub-status.json");
+        std::fs::create_dir_all(&sub).unwrap();
+        assert!(read_with(&sub, SystemTime::now(), || true).is_none());
+        std::fs::remove_dir_all(&sub).ok();
+
+        // A FIFO must not be opened either: the read would block until a writer appears.
+        let fifo = dir.join("fifo");
+        let made = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if made {
+            assert!(read_with(&fifo, SystemTime::now(), || true).is_none());
+        }
         std::fs::remove_dir_all(&dir).ok();
     }
 
