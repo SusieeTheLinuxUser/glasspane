@@ -41,7 +41,7 @@ The info box is an HTML page (`data/panel.html`) in a `webkit6::WebView` since m
 
 - Arch deps: `sudo pacman -S --needed gtk4 gtk4-layer-shell webkitgtk-6.0`.
 - `cargo build --release`, then `install -Dm755 target/release/glasspane ~/.local/bin/glasspane` (the desktop entry runs `glasspane` from `PATH`).
-- `install -Dm644 data/io.github.SusieeTheLinuxUser.Glasspane.desktop ~/.local/share/applications/` so the portal can match the app ID and the launcher shows Glasspane.
+- `install -Dm644 data/io.github.SusieeTheLinuxUser.Glasspane.desktop ~/.local/share/applications/io.github.SusieeTheLinuxUser.Glasspane.desktop` so the portal can match the app ID and the launcher shows Glasspane.
 - Run `glasspane` from a Plasma Wayland session (or pick it in the app launcher).
 - First run: KDE asks to confirm the shortcuts (defaults **Shift+F2** interactive panel, **Shift+F3** pin HUD). A newly added shortcut triggers that confirm once more. Change it later in System Settings → Shortcuts → Glasspane.
 - Agents: never launch the overlay on the user's desktop. Build and test headless (`nice -n 19 cargo test`).
@@ -65,3 +65,4 @@ The info box is an HTML page (`data/panel.html`) in a `webkit6::WebView` since m
 - 2026-12-02: monitor setting: `[display] monitor = DP-1` in config.ini picks the output. Following the game's monitor automatically is not possible: Wayland does not tell other apps which output a window is on (it would need a KWin script).
 - 2026-12-04: bug sweep: the HTML panel title is one line with an ellipsis (a wrapped title pushed the totals out of the fixed 110 px view); SIGTERM/SIGINT now quit cleanly so the last play time is saved. Open question, not checked on a real desktop: whether Escape still reaches the window's key controller while the WebView has keyboard focus.
 - 2026-12-05: bug sweep: Wine games whose truncated `comm` is cut mid-UTF-8 character are detected again (`stat`/`comm` read as bytes, converted lossily); a backwards clock step can no longer store an inverted session that let a later session overlap; the overlay now logs and quits when the shortcut portal closes its session instead of running on with dead hotkeys.
+- 2026-12-06: release 0.1.0 review fixes: Escape is caught in the capture phase, so a focused WebView cannot swallow it (still not checked on a real desktop); the shortcut portal streams are subscribed before binding and missing bound shortcuts are logged; saving `pinned` writes through a symlinked config.ini; week start is right on a day whose midnight DST skips.

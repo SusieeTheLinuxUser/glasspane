@@ -402,6 +402,8 @@ fn build(app: &gtk::Application) {
 
     // Escape leaves interactive mode too, so the keyboard grab is never a trap.
     let keys = gtk::EventControllerKey::new();
+    // Capture phase: the window sees Escape before a focused WebView can eat it.
+    keys.set_propagation_phase(gtk::PropagationPhase::Capture);
     let o = overlay.clone();
     keys.connect_key_pressed(move |_, key, _, _| {
         if key == gdk::Key::Escape && o.interactive.get() {
@@ -465,12 +467,20 @@ async fn listen_for_shortcut(on_shortcut: impl Fn(&str)) -> ashpd::Result<&'stat
         NewShortcut::new(PIN_SHORTCUT_ID, "Pin or unpin the Glasspane HUD")
             .preferred_trigger(PIN_TRIGGER),
     ];
-    portal
+    // Subscribe before binding so a signal sent right after the bind is not missed.
+    let activated = portal.receive_activated().await?;
+    let closed = session.receive_closed().await?;
+    let bound = portal
         .bind_shortcuts(&session, &shortcuts, None, Default::default())
         .await?
         .response()?;
-    let activated = portal.receive_activated().await?;
-    let closed = session.receive_closed().await?;
+    for id in [SHORTCUT_ID, PIN_SHORTCUT_ID] {
+        if !bound.shortcuts().iter().any(|s| s.id() == id) {
+            eprintln!(
+                "glasspane: the portal did not bind shortcut \"{id}\"; set it in System Settings -> Shortcuts"
+            );
+        }
+    }
     futures_util::pin_mut!(activated, closed);
     // Returns why listening stopped: the portal closed the session, or the
     // activation stream ended (e.g. the D-Bus connection went away).

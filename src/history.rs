@@ -185,17 +185,22 @@ pub fn week_start(now_local: &glib::DateTime) -> i64 {
 /// Midnight of the day `day_offset` days away from `now_local`'s day.
 /// Falls back to `now_local` itself rather than panicking in a UI timer.
 fn midnight(now_local: &glib::DateTime, day_offset: i32) -> glib::DateTime {
-    glib::DateTime::new(
-        &now_local.timezone(),
-        now_local.year(),
-        now_local.month(),
-        now_local.day_of_month(),
-        0,
-        0,
-        0.0,
-    )
-    .and_then(|day| day.add_days(day_offset))
-    .unwrap_or_else(|_| now_local.clone())
+    // Shift the date first, then build 00:00: on a day whose midnight is
+    // skipped by DST, glib gives 01:00, which add_days would carry over.
+    now_local
+        .add_days(day_offset)
+        .and_then(|day| {
+            glib::DateTime::new(
+                &now_local.timezone(),
+                day.year(),
+                day.month(),
+                day.day_of_month(),
+                0,
+                0,
+                0.0,
+            )
+        })
+        .unwrap_or_else(|_| now_local.clone())
 }
 
 #[cfg(test)]
@@ -448,13 +453,22 @@ mod tests {
         let dir = temp_dir("dirty");
         // A regular file where the parent dir should be: create_dir_all fails,
         // the error propagates out of write_sessions, and dirty stays true.
+        // Open first (path missing = NotFound, so read_failed stays false and
+        // the save really reaches the write path), then put the blocker in.
         let blocker = dir.join("blocker");
+        let path = blocker.join("sessions.jsonl");
+        let mut h = History::open(path.clone());
+        assert!(!h.read_failed);
         std::fs::write(&blocker, b"not a dir").unwrap();
-        let mut h = History::open(blocker.join("sessions.jsonl"));
         h.observe(1000, Some(("Deadlock", None, 900)));
         assert!(h.dirty);
         h.save_if_dirty();
         assert!(h.dirty, "a failed save must not clear dirty");
+        // Once the blocker is gone the retry writes the session and clears dirty.
+        std::fs::remove_file(&blocker).unwrap();
+        h.save_if_dirty();
+        assert!(!h.dirty);
+        assert!(std::fs::read_to_string(&path).unwrap().contains("Deadlock"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
