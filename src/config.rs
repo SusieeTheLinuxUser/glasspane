@@ -55,6 +55,10 @@ fn load_monitor_from(path: &Path) -> Option<String> {
 
 /// Writes `pinned` to `path`, creating the parent dir; existing keys are kept.
 pub fn save_pinned_to(path: &Path, pinned: bool) -> Result<(), std::io::Error> {
+    // A symlinked config (dotfiles) is written through to its target, so the
+    // atomic rename does not replace the link with a plain file.
+    let resolved = std::fs::canonicalize(path).ok();
+    let path = resolved.as_deref().unwrap_or(path);
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
@@ -107,6 +111,20 @@ mod tests {
         save_pinned_to(&path, true).unwrap();
         save_pinned_to(&path, false).unwrap();
         assert!(!load_pinned_from(&path));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_keeps_symlink() {
+        let dir = temp_dir("symlink");
+        let target = dir.join("dotfiles.ini");
+        std::fs::write(&target, "[display]\nmonitor=DP-1\n").unwrap();
+        let link = dir.join("config.ini");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        save_pinned_to(&link, true).unwrap();
+        assert!(std::fs::symlink_metadata(&link).unwrap().is_symlink());
+        assert!(load_pinned_from(&target));
+        assert_eq!(load_monitor_from(&target).as_deref(), Some("DP-1"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
