@@ -1,0 +1,63 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
+<title>Glasspane gear panel</title>
+<style>
+html, body { background: transparent; margin: 0; }
+body { font-family: system-ui, sans-serif; }
+#box {
+  box-sizing: border-box;
+  width: 300px;
+  background: rgba(20, 20, 28, 0.88);
+  color: #f2f2f7;
+  border-radius: 12px;
+  padding: 10px 14px;
+}
+body.pinned #box { background: rgba(20, 20, 28, 0.6); }
+#head { display: flex; justify-content: space-between; gap: 12px; font-weight: bold; font-size: 14px; }
+#rows { margin-top: 4px; }
+.row { display: flex; justify-content: space-between; gap: 12px; font-size: 13px; line-height: 18px; }
+.row .label { opacity: 0.85; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.row .value { font-weight: bold; white-space: nowrap; }
+#off { margin-top: 4px; font-size: 13px; opacity: 0.75; }
+</style>
+</head>
+<body>
+<div id="box">
+  <div id="head"><span>Rig Hub</span><span id="panel"></span></div>
+  <div id="rows"></div>
+  <div id="off" hidden>Rig Hub not running</div>
+</div>
+<script>
+window.gear = {
+  update: function (data) {
+    var rows = document.getElementById('rows');
+    var off = document.getElementById('off');
+    var panel = document.getElementById('panel');
+    rows.textContent = '';
+    var list = data.rows || [];
+    for (var i = 0; i < list.length; i++) {
+      var row = document.createElement('div');
+      row.className = 'row';
+      var label = document.createElement('span');
+      label.className = 'label';
+      label.textContent = String(list[i][0]);
+      var value = document.createElement('span');
+      value.className = 'value';
+      value.textContent = String(list[i][1]);
+      row.appendChild(label);
+      row.appendChild(value);
+      rows.appendChild(row);
+    }
+    rows.hidden = !data.running;
+    off.hidden = !!data.running;
+    panel.textContent = data.running ? String(data.panel || '') : '';
+    document.body.classList.toggle('pinned', !!data.pinned);
+  }
+};
+window.gear.update({ running: false, panel: '', rows: [], pinned: false });
+</script>
+</body>
+</html>

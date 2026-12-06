@@ -4,6 +4,7 @@
 
 mod config;
 mod game;
+mod gear;
 mod history;
 mod web;
 
@@ -62,6 +63,14 @@ struct Overlay {
     web_ready: Cell<bool>,
     /// The HTML panel failed for good (load error or web process died).
     web_failed: Cell<bool>,
+    /// Gear panel (Rig Hub status) webview; hidden until its page finished loading.
+    gear_view: webkit6::WebView,
+    /// The gear page finished loading and is usable.
+    gear_ready: Cell<bool>,
+    /// The gear page failed for good; the panel is hidden for the rest of the run.
+    gear_failed: Cell<bool>,
+    /// Last gear payload pushed to the page, to skip no-change pushes.
+    gear_last: RefCell<Option<String>>,
     /// Interactive: panel shown, dimmed, whole surface takes clicks and keys.
     interactive: Cell<bool>,
     /// Pinned: panel shown but still click-through (never takes clicks or keys).
@@ -171,6 +180,35 @@ impl Overlay {
                 |_| {},
             );
         }
+        self.refresh_gear();
+    }
+
+    /// Pushes Rig Hub's status to the gear page. One small local file read per
+    /// refresh (size-capped), so this never blocks the overlay; a missing,
+    /// stale or garbled file just shows "Rig Hub not running".
+    fn refresh_gear(&self) {
+        if !self.gear_ready.get() || self.gear_failed.get() {
+            return;
+        }
+        let status = gear::read_default();
+        let data = web::GearData {
+            running: status.is_some(),
+            panel: status.as_ref().map_or(String::new(), |s| s.panel.clone()),
+            rows: status.map_or_else(Vec::new, |s| s.rows),
+            pinned: self.pinned_hud(),
+        };
+        let script = web::gear_update_script(&data);
+        if self.gear_last.borrow().as_deref() == Some(script.as_str()) {
+            return;
+        }
+        self.gear_last.replace(Some(script.clone()));
+        self.gear_view.evaluate_javascript(
+            &script,
+            None,
+            None,
+            None::<&gtk::gio::Cancellable>,
+            |_| {},
+        );
     }
 
     /// Pinned look (lighter box): pinned and not interactive, same as the native css class.
@@ -311,8 +349,13 @@ fn build(app: &gtk::Application) {
     let web_view = web::new_panel_view();
     web_view.set_visible(false);
 
+    let gear_view = web::new_gear_view();
+    gear_view.set_visible(false);
+    gear_view.set_margin_top(10);
+
     panel.append(&native);
     panel.append(&web_view);
+    panel.append(&gear_view);
     panel.set_visible(false);
     window.set_child(Some(&panel));
 
@@ -329,6 +372,10 @@ fn build(app: &gtk::Application) {
         icon_uri: RefCell::new(None),
         web_ready: Cell::new(false),
         web_failed: Cell::new(false),
+        gear_view,
+        gear_ready: Cell::new(false),
+        gear_failed: Cell::new(false),
+        gear_last: RefCell::new(None),
         interactive: Cell::new(false),
         // A pinned HUD comes back after a restart.
         pinned: Cell::new(config::load_pinned()),
@@ -362,6 +409,37 @@ fn build(app: &gtk::Application) {
         );
         o.web_fallback();
     });
+
+    // The gear panel has no native fallback: if its page fails, hide it for the
+    // rest of the run and keep the info box.
+    let o = overlay.clone();
+    overlay.gear_view.connect_load_changed(move |view, event| {
+        if event == webkit6::LoadEvent::Finished && !o.gear_ready.get() && !o.gear_failed.get() {
+            o.gear_ready.set(true);
+            view.set_visible(true);
+            // Push the current gear data once the page can receive it.
+            o.refresh();
+        }
+    });
+    let o = overlay.clone();
+    overlay
+        .gear_view
+        .connect_load_failed(move |_, _, uri, err| {
+            eprintln!("glasspane: gear panel failed, hiding it: {uri}: {err}");
+            o.gear_failed.set(true);
+            o.gear_view.set_visible(false);
+            true
+        });
+    let o = overlay.clone();
+    overlay
+        .gear_view
+        .connect_web_process_terminated(move |_, reason| {
+            eprintln!(
+                "glasspane: gear panel failed, hiding it: web process terminated ({reason:?})"
+            );
+            o.gear_failed.set(true);
+            o.gear_view.set_visible(false);
+        });
 
     // Persist the play history on shutdown, recording the running game first so
     // the time since the last 30 s poll is not lost.
