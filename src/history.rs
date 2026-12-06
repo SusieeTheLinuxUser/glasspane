@@ -1,0 +1,597 @@
+//! Play session history in `$XDG_DATA_HOME/glasspane/sessions.jsonl` (one JSON
+//! object per line, atomic rewrite on save).
+
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+use gtk4::glib;
+use serde::{Deserialize, Serialize};
+
+/// A game that started at most this long after the last session ended
+/// continues it (two 30 s polls; a quick relaunch counts as one session).
+const SAME_SESSION_SLACK_SECS: i64 = 60;
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct Session {
+    pub game: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_id: Option<u32>,
+    /// Unix seconds.
+    pub start: i64,
+    /// Unix seconds.
+    pub end: i64,
+}
+
+pub struct History {
+    path: PathBuf,
+    sessions: Vec<Session>,
+    dirty: bool,
+    /// The file exists but couldn't be read: never save over it this run.
+    read_failed: bool,
+}
+
+impl History {
+    /// History at the default path: `$XDG_DATA_HOME/glasspane/sessions.jsonl`.
+    pub fn open_default() -> History {
+        History::open(
+            glib::user_data_dir()
+                .join("glasspane")
+                .join("sessions.jsonl"),
+        )
+    }
+
+    /// Loads the file; blank or unparsable lines are skipped (a crash may leave
+    /// a torn last line, even one cut inside a multibyte game name, so the file
+    /// is read as bytes, not UTF-8 text), a missing file means an empty
+    /// history. Any other read error (permissions, I/O) disables saving for
+    /// this run, so an empty in-memory history never overwrites the real file.
+    /// Never panics.
+    pub fn open(path: PathBuf) -> History {
+        let mut sessions = Vec::new();
+        let mut read_failed = false;
+        match std::fs::read(&path) {
+            Ok(bytes) => {
+                for line in bytes.split(|b| *b == b'\n') {
+                    if line.iter().all(|b| b.is_ascii_whitespace()) {
+                        continue;
+                    }
+                    if let Ok(session) = serde_json::from_slice::<Session>(line) {
+                        sessions.push(session);
+                    }
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                eprintln!(
+                    "glasspane: could not read play history {}: {e}; not saving this run",
+                    path.display()
+                );
+                read_failed = true;
+            }
+        }
+        History {
+            path,
+            sessions,
+            dirty: false,
+            read_failed,
+        }
+    }
+
+    /// Records an observation: `(name, app_id, start_unix)` of the running game,
+    /// or None when no game is running (then nothing changes). The same game
+    /// that started before the last session's end (plus slack for the poll
+    /// interval) extends that session: this covers the start time moving when
+    /// a launcher process exits, and an overlay restart (the start comes from
+    /// /proc). Anything else starts a new session whose start is clamped to at
+    /// least the previous session's end, so sessions never overlap (a new
+    /// session starts no earlier than the previous one ended).
+    pub fn observe(&mut self, now: i64, game: Option<(&str, Option<u32>, i64)>) {
+        let Some((name, app_id, start)) = game else {
+            return;
+        };
+        if let Some(last) = self.sessions.last_mut()
+            && same_game(last, name, app_id)
+            && start <= last.end.saturating_add(SAME_SESSION_SLACK_SECS)
+        {
+            let end = last.end.max(now);
+            if end != last.end {
+                last.end = end;
+                self.dirty = true;
+            }
+            return;
+        }
+        // The game may have switched back and forth, so the reported start can
+        // precede the previous session's end; clamp so sessions never overlap.
+        let start = match self.sessions.last() {
+            Some(last) => start.max(last.end),
+            None => start,
+        };
+        self.sessions.push(Session {
+            game: name.to_string(),
+            app_id,
+            start,
+            // A backwards clock step must never store an inverted session.
+            end: now.max(start),
+        });
+        self.dirty = true;
+    }
+
+    /// Total seconds of this game played within [from, to], clipped at both
+    /// ends. Steam games are matched by app id; other games are matched by name.
+    pub fn total_between(&self, game: &str, app_id: Option<u32>, from: i64, to: i64) -> i64 {
+        self.sessions
+            .iter()
+            .filter(|s| same_game(s, game, app_id))
+            .map(|s| s.end.min(to).saturating_sub(s.start.max(from)).max(0))
+            .fold(0, i64::saturating_add)
+    }
+
+    /// Persists all sessions if anything changed since the last save.
+    pub fn save_if_dirty(&mut self) {
+        if !self.dirty || self.read_failed {
+            return;
+        }
+        match write_sessions(&self.path, &self.sessions) {
+            Ok(()) => self.dirty = false,
+            Err(e) => eprintln!("glasspane: could not save play history: {e}"),
+        }
+    }
+}
+
+fn same_game(session: &Session, name: &str, app_id: Option<u32>) -> bool {
+    match (session.app_id, app_id) {
+        (Some(existing), Some(current)) => existing == current,
+        (None, None) => session.game == name,
+        _ => false,
+    }
+}
+
+// ponytail: the whole file is rewritten on each save — fine for thousands of
+// sessions; switch to append-only if it ever grows huge.
+fn write_sessions(path: &Path, sessions: &[Session]) -> std::io::Result<()> {
+    let dir = path
+        .parent()
+        .filter(|d| !d.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(dir)?;
+    let mut tmp_name = path.file_name().unwrap_or_default().to_owned();
+    tmp_name.push(".tmp");
+    let tmp = path.with_file_name(tmp_name);
+    let mut file = std::fs::File::create(&tmp)?;
+    for session in sessions {
+        let mut line = serde_json::to_string(session).map_err(std::io::Error::other)?;
+        line.push('\n');
+        file.write_all(line.as_bytes())?;
+    }
+    file.sync_all()?;
+    std::fs::rename(&tmp, path)?;
+    // fsync the directory too, so the rename itself survives a power cut.
+    std::fs::File::open(dir)?.sync_all()?;
+    Ok(())
+}
+
+/// Unix time of midnight at the start of `now_local`'s day, in `now_local`'s
+/// own timezone.
+pub fn today_start(now_local: &glib::DateTime) -> i64 {
+    midnight(now_local, 0).to_unix()
+}
+
+/// Unix time of midnight of this week's Monday (day_of_week: 1 = Monday), in
+/// `now_local`'s own timezone; add_days keeps wall-clock time, so DST is handled.
+pub fn week_start(now_local: &glib::DateTime) -> i64 {
+    midnight(now_local, -(now_local.day_of_week() - 1)).to_unix()
+}
+
+/// Midnight of the day `day_offset` days away from `now_local`'s day.
+/// Falls back to `now_local` itself rather than panicking in a UI timer.
+fn midnight(now_local: &glib::DateTime, day_offset: i32) -> glib::DateTime {
+    // Shift the date first, then build 00:00: on a day whose midnight is
+    // skipped by DST, glib gives 01:00, which add_days would carry over.
+    now_local
+        .add_days(day_offset)
+        .and_then(|day| {
+            glib::DateTime::new(
+                &now_local.timezone(),
+                day.year(),
+                day.month(),
+                day.day_of_month(),
+                0,
+                0,
+                0.0,
+            )
+        })
+        .unwrap_or_else(|_| now_local.clone())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Unique temp dir per test (pid + test name); the caller removes it.
+    fn temp_dir(name: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("glasspane-test-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn session(game: &str, start: i64, end: i64) -> Session {
+        Session {
+            game: game.to_string(),
+            app_id: None,
+            start,
+            end,
+        }
+    }
+
+    #[test]
+    fn observe_extend_and_new_sessions() {
+        let dir = temp_dir("observe");
+        let mut h = History::open(dir.join("sessions.jsonl"));
+        h.observe(1000, Some(("Deadlock", Some(1422450), 900)));
+        assert_eq!(
+            h.sessions,
+            vec![Session {
+                game: "Deadlock".to_string(),
+                app_id: Some(1422450),
+                start: 900,
+                end: 1000,
+            }]
+        );
+        // Same game, start jittered by a second: extends end.
+        h.observe(1100, Some(("Deadlock", Some(1422450), 901)));
+        assert_eq!(h.sessions.len(), 1);
+        assert_eq!(h.sessions[0].end, 1100);
+        // Earlier now never shrinks end.
+        h.observe(1050, Some(("Deadlock", Some(1422450), 901)));
+        assert_eq!(h.sessions[0].end, 1100);
+        // Launcher exited, so the earliest start moved later: still one session.
+        h.observe(1130, Some(("Deadlock", Some(1422450), 960)));
+        assert_eq!(h.sessions.len(), 1);
+        assert_eq!((h.sessions[0].start, h.sessions[0].end), (900, 1130));
+        // Started well after the last session ended: a second session.
+        h.observe(2000, Some(("Deadlock", Some(1422450), 1500)));
+        assert_eq!(h.sessions.len(), 2);
+        assert_eq!(h.sessions[1].start, 1500);
+        // A different game: another new session.
+        h.observe(2100, Some(("Other", None, 2050)));
+        assert_eq!(h.sessions.len(), 3);
+        // None changes nothing.
+        h.observe(2200, None);
+        assert_eq!(h.sessions.len(), 3);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn same_name_steam_apps_start_separate_sessions() {
+        let dir = temp_dir("same-name-apps");
+        let mut h = History::open(dir.join("sessions.jsonl"));
+        h.observe(100, Some(("Shared Name", Some(10), 90)));
+        h.observe(200, Some(("Shared Name", Some(20), 150)));
+
+        assert_eq!(h.sessions.len(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn total_between_clips_and_filters() {
+        let dir = temp_dir("total");
+        let mut h = History::open(dir.join("sessions.jsonl"));
+        h.sessions = vec![
+            session("A", 100, 200),
+            session("A", 300, 500),
+            session("B", 0, 1000),
+        ];
+        // Overlap clipped at both ends: [100,200]∩[150,350] + [300,500]∩[150,350].
+        assert_eq!(h.total_between("A", None, 150, 350), 100);
+        // Sessions fully outside contribute 0.
+        assert_eq!(h.total_between("A", None, 600, 700), 0);
+        // Other games are ignored.
+        assert_eq!(h.total_between("B", None, 250, 350), 100);
+        assert_eq!(h.total_between("A", None, 0, 1000), 300);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn total_between_separates_same_name_steam_apps() {
+        let dir = temp_dir("same-name-app-totals");
+        let mut h = History::open(dir.join("sessions.jsonl"));
+        h.sessions = vec![
+            Session {
+                game: "Shared Name".to_string(),
+                app_id: Some(10),
+                start: 100,
+                end: 200,
+            },
+            Session {
+                game: "Shared Name".to_string(),
+                app_id: Some(20),
+                start: 300,
+                end: 500,
+            },
+        ];
+
+        assert_eq!(h.total_between("Shared Name", Some(10), 0, 1000), 100);
+        assert_eq!(h.total_between("Shared Name", Some(20), 0, 1000), 200);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn extreme_timestamps_do_not_overflow() {
+        let dir = temp_dir("extreme-timestamps");
+        let mut h = History::open(dir.join("sessions.jsonl"));
+        h.sessions = vec![session("A", i64::MIN, 0), session("A", 0, i64::MAX)];
+        assert_eq!(h.total_between("A", None, i64::MIN, i64::MAX), i64::MAX);
+
+        h.sessions = vec![session("A", 0, i64::MAX)];
+        h.observe(i64::MAX, Some(("A", None, i64::MAX - 100)));
+        assert_eq!(h.sessions.len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_open_roundtrip() {
+        let dir = temp_dir("roundtrip");
+        let path = dir.join("sessions.jsonl");
+        let mut h = History::open(path.clone());
+        h.observe(1000, Some(("Deadlock", Some(1422450), 900)));
+        h.observe(2000, Some(("Other", None, 1900)));
+        h.save_if_dirty();
+        // No .tmp file is left behind.
+        assert!(!dir.join("sessions.jsonl.tmp").exists());
+        // app_id is omitted when None.
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.lines().next().unwrap().contains("\"app_id\":1422450"));
+        assert!(!text.lines().nth(1).unwrap().contains("app_id"));
+        // Round-trips.
+        let h2 = History::open(path.clone());
+        assert_eq!(h2.sessions, h.sessions);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn open_tolerates_torn_last_line_and_missing_file() {
+        let dir = temp_dir("torn");
+        let path = dir.join("sessions.jsonl");
+        let mut h = History::open(path.clone());
+        h.observe(1000, Some(("Deadlock", Some(1422450), 900)));
+        h.observe(2000, Some(("Other", None, 1900)));
+        h.save_if_dirty();
+        // Simulate a crash mid-write: append a torn line.
+        let mut text = std::fs::read_to_string(&path).unwrap();
+        text.push_str("{\"game\": \"tor");
+        std::fs::write(&path, text).unwrap();
+        let h2 = History::open(path.clone());
+        assert_eq!(h2.sessions.len(), 2);
+        // Missing file = empty history.
+        let h3 = History::open(dir.join("missing.jsonl"));
+        assert!(h3.sessions.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn open_tolerates_line_with_invalid_utf8() {
+        let dir = temp_dir("utf8");
+        let path = dir.join("sessions.jsonl");
+        // Two valid lines, then a torn line cut inside a multibyte char.
+        let mut bytes = Vec::new();
+        for s in [session("Alpha", 100, 200), session("Beta", 300, 400)] {
+            bytes.extend_from_slice(serde_json::to_string(&s).unwrap().as_bytes());
+            bytes.push(b'\n');
+        }
+        bytes.extend_from_slice(b"{\"game\":\"Caf\xc3");
+        bytes.push(b'\n');
+        std::fs::write(&path, bytes).unwrap();
+        let h = History::open(path);
+        assert_eq!(
+            h.sessions,
+            vec![session("Alpha", 100, 200), session("Beta", 300, 400)]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn observe_clamps_new_session_start_to_previous_end() {
+        let dir = temp_dir("clamp");
+        let mut h = History::open(dir.join("sessions.jsonl"));
+        // Game switches A -> B -> A while both run; starts go backwards.
+        h.observe(200, Some(("A", None, 100)));
+        h.observe(220, Some(("B", None, 150)));
+        h.observe(240, Some(("A", None, 100)));
+        assert_eq!(h.sessions.len(), 3);
+        assert_eq!(
+            (h.sessions[0].start, h.sessions[0].end),
+            (100, 200),
+            "first A session is untouched"
+        );
+        assert_eq!(
+            (
+                h.sessions[1].game.as_str(),
+                h.sessions[1].start,
+                h.sessions[1].end
+            ),
+            ("B", 200, 220),
+            "B starts no earlier than A ended"
+        );
+        assert_eq!(
+            (
+                h.sessions[2].game.as_str(),
+                h.sessions[2].start,
+                h.sessions[2].end
+            ),
+            ("A", 220, 240),
+            "second A starts no earlier than B ended"
+        );
+        // No overlaps: 100..200 plus 220..240.
+        assert_eq!(h.total_between("A", None, 0, 300), 120);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn observe_clock_step_back_never_overlaps() {
+        let dir = temp_dir("clock-step-back");
+        let mut h = History::open(dir.join("sessions.jsonl"));
+        // The clock steps backwards between polls.
+        h.observe(1000, Some(("A", None, 900)));
+        h.observe(900, Some(("B", None, 850)));
+        h.observe(950, Some(("C", None, 940)));
+        assert!(
+            h.sessions.iter().all(|s| s.end >= s.start),
+            "no inverted session: {:?}",
+            h.sessions
+        );
+        let total = h.total_between("A", None, 0, 2000)
+            + h.total_between("B", None, 0, 2000)
+            + h.total_between("C", None, 0, 2000);
+        assert!(total <= 100, "no double counting, got {total}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_failure_keeps_dirty() {
+        let dir = temp_dir("dirty");
+        // A regular file where the parent dir should be: create_dir_all fails,
+        // the error propagates out of write_sessions, and dirty stays true.
+        // Open first (path missing = NotFound, so read_failed stays false and
+        // the save really reaches the write path), then put the blocker in.
+        let blocker = dir.join("blocker");
+        let path = blocker.join("sessions.jsonl");
+        let mut h = History::open(path.clone());
+        assert!(!h.read_failed);
+        std::fs::write(&blocker, b"not a dir").unwrap();
+        h.observe(1000, Some(("Deadlock", None, 900)));
+        assert!(h.dirty);
+        h.save_if_dirty();
+        assert!(h.dirty, "a failed save must not clear dirty");
+        // Once the blocker is gone the retry writes the session and clears dirty.
+        std::fs::remove_file(&blocker).unwrap();
+        h.save_if_dirty();
+        assert!(!h.dirty);
+        assert!(std::fs::read_to_string(&path).unwrap().contains("Deadlock"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unreadable_file_is_never_overwritten() {
+        let dir = temp_dir("unreadable");
+        // A directory at the path: reading fails with an error other than
+        // NotFound, so saving must be skipped instead of replacing it.
+        let path = dir.join("sessions.jsonl");
+        std::fs::create_dir_all(path.join("keep")).unwrap();
+        let mut h = History::open(path.clone());
+        assert!(h.read_failed);
+        h.observe(1000, Some(("Deadlock", None, 900)));
+        h.save_if_dirty();
+        assert!(path.join("keep").is_dir(), "original must be untouched");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn today_and_week_start_in_utc() {
+        let tz = glib::TimeZone::utc();
+        // Wednesday 2026-12-02 15:30 UTC.
+        let now = glib::DateTime::new(&tz, 2026, 12, 2, 15, 30, 0.0).unwrap();
+        assert_eq!(now.day_of_week(), 3);
+        let today = glib::DateTime::new(&tz, 2026, 12, 2, 0, 0, 0.0)
+            .unwrap()
+            .to_unix();
+        let monday = glib::DateTime::new(&tz, 2026, 11, 30, 0, 0, 0.0)
+            .unwrap()
+            .to_unix();
+        assert_eq!(today, 1796169600);
+        assert_eq!(monday, 1795996800);
+        assert_eq!(today_start(&now), today);
+        assert_eq!(week_start(&now), monday);
+        // Sunday 2026-12-06 belongs to the week that started Monday 2026-11-30.
+        let sunday = glib::DateTime::new(&tz, 2026, 12, 6, 10, 0, 0.0).unwrap();
+        assert_eq!(week_start(&sunday), monday);
+        // Monday itself starts its own week.
+        let monday_dt = glib::DateTime::new(&tz, 2026, 11, 30, 8, 0, 0.0).unwrap();
+        assert_eq!(week_start(&monday_dt), monday);
+    }
+
+    #[test]
+    fn observe_slack_boundary_60_extends_61_starts_new() {
+        let dir = temp_dir("slack-boundary");
+        // start == last.end + 60 still extends the session.
+        let mut h = History::open(dir.join("extend.jsonl"));
+        h.observe(1000, Some(("A", None, 900)));
+        h.observe(2000, Some(("A", None, 1060)));
+        assert_eq!(h.sessions.len(), 1);
+        assert_eq!(h.sessions[0].end, 2000);
+
+        // start == last.end + 61 is a new session.
+        let mut h2 = History::open(dir.join("new.jsonl"));
+        h2.observe(1000, Some(("A", None, 900)));
+        h2.observe(2000, Some(("A", None, 1061)));
+        assert_eq!(h2.sessions.len(), 2);
+        assert_eq!((h2.sessions[1].start, h2.sessions[1].end), (1061, 2000));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_if_dirty_without_changes_writes_nothing() {
+        let dir = temp_dir("save-clean");
+        let path = dir.join("sessions.jsonl");
+        let mut h = History::open(path.clone());
+        // observe(None) on a missing path: not dirty, no file created.
+        h.observe(1000, None);
+        h.save_if_dirty();
+        assert!(!path.exists());
+
+        // An observe that does not move `end` leaves dirty false after a save.
+        h.observe(1000, Some(("A", None, 900)));
+        assert!(h.dirty);
+        h.save_if_dirty();
+        assert!(!h.dirty);
+        h.observe(500, Some(("A", None, 900))); // now <= end: end unchanged
+        assert!(!h.dirty);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn same_game_requires_matching_app_id_presence() {
+        let dir = temp_dir("same-game-appid");
+        let mut h = History::open(dir.join("sessions.jsonl"));
+        h.sessions = vec![
+            Session {
+                game: "A".to_string(),
+                app_id: Some(10),
+                start: 100,
+                end: 200,
+            },
+            Session {
+                game: "B".to_string(),
+                app_id: None,
+                start: 300,
+                end: 500,
+            },
+        ];
+        // Session has Some(app_id), query None with the same name: not the same game.
+        assert_eq!(h.total_between("A", None, 0, 1000), 0);
+        // Session has None, query Some (app id no session has) with the same
+        // name: not the same game.
+        assert_eq!(h.total_between("B", Some(999), 0, 1000), 0);
+        // Matching presence still counts.
+        assert_eq!(h.total_between("A", Some(10), 0, 1000), 100);
+        assert_eq!(h.total_between("B", None, 0, 1000), 200);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn today_and_week_start_in_fixed_offset_zone() {
+        // +01:00 fixed offset: 2026-12-02 00:30 +01:00 == 2026-12-01 23:30 UTC.
+        let tz = glib::TimeZone::from_offset(3600);
+        let now = glib::DateTime::new(&tz, 2026, 12, 2, 0, 30, 0.0).unwrap();
+        assert_eq!(now.to_unix(), 1796167800); // 2026-12-01 23:30 UTC
+        // That zone's midnight of Dec 2 is 2026-12-01 23:00 UTC (1796166000),
+        // not UTC's midnight of Dec 1 (1796083200).
+        assert_eq!(today_start(&now), 1796166000);
+        assert_ne!(today_start(&now), 1796083200);
+        // Wednesday 2026-12-02: the week started Monday 2026-11-30, midnight +01:00
+        // == 2026-11-29 23:00 UTC.
+        assert_eq!(now.day_of_week(), 3);
+        assert_eq!(week_start(&now), 1795993200);
+    }
+}

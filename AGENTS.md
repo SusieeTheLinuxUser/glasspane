@@ -14,10 +14,55 @@ An Overwolf-style in-game overlay for Linux. Rust. First target: KDE Plasma 6, W
 - Game detection: read `/proc`. For Proton/Wine games the real `.exe` is in the command line, and Wine rewrites argv after start, so re-read it on every poll.
 - No Python. Podman, never Docker.
 
+## UI stack: gtk4 + gtk4-layer-shell (+ webkit6 for HTML panels)
+
+Options weighed (2026-12-02):
+
+- **(a) gtk4 + gtk4-layer-shell + webkit6** — picked.
+  - Layer-shell, input regions and keyboard modes are one call each (`gtk4-layer-shell` crate, `gdk::Surface::set_input_region`).
+  - WebKitGTK 6 is a GTK4 widget, so HTML panels drop into the same window later. Maintained gtk-rs bindings.
+  - Cost: system libs (gtk4, gtk4-layer-shell, later webkitgtk-6.0) must be installed.
+- (b) smithay-client-toolkit + own rendering: full control, but we'd write text, layout and input ourselves, and there's no webview to host HTML panels. Too much work for the "panels are web pages" goal.
+- (c) wry/webkit2gtk + gtk3 layer-shell: wry is nice, but it's stuck on GTK3, and the gtk3-rs bindings are unmaintained. A dead end.
+
+The info box is an HTML page (`data/panel.html`) in a `webkit6::WebView` since milestone 3. The native GTK box stays as a fallback: it shows until the page finishes loading, and takes over for the rest of the run if the load fails or the web process dies.
+
+## Layout
+
+- `src/main.rs`: layer-shell window, mode switching, GlobalShortcuts portal (`ashpd`, `async-io` runtime on the GLib main loop). Two flags drive everything through `Overlay::apply()`: `interactive` (Shift+F2: panel shown, dimmed, takes clicks and keys) and `pinned` (Shift+F3: panel shown as a click-through HUD, no dimming). Panel visible = either flag; input region and keyboard grab = `interactive` only. Escape clears `interactive` only, so closing interactive mode while pinned goes back to the HUD.
+- `src/history.rs`: play sessions in `$XDG_DATA_HOME/glasspane/sessions.jsonl`, one JSON object per line (`game`, `app_id`, `start`, `end` in unix seconds). Saved every 30 s and on exit by an atomic rewrite (`.tmp` + fsync + rename); a torn line is skipped on load. Picked JSON lines over SQLite: no C build (bundled SQLite would be a slow compile), human-readable, and the file stays tiny. The same game that started before the last session's end + 60 s continues that session, so sessions never overlap and totals never double count. `today_start` / `week_start` (Monday) use the local timezone via `glib::DateTime`.
+- Shutdown: `glib-unix` `unix_signal_add_local` (kept installed, so a second Ctrl+C cannot kill the save) turns SIGTERM/SIGINT (logout, Ctrl+C) into `app.quit()`, so the `shutdown` handler still saves the history. glib 0.22 itself has no signal binding, and `glib-unix` with `default-features = false` does not compile (0.22.8), so keep its defaults.
+- `src/config.rs`: settings in `$XDG_CONFIG_HOME/glasspane/config.ini` (glib `KeyFile`, atomic save). Holds `[hud] pinned` (written by Shift+F3) and `[display] monitor` (set by hand, a connector name like `DP-1`; the app never writes it). An unknown name prints the connected connectors and falls back to the default output.
+- `src/game.rs`: game detection from `/proc` + Steam manifests, session time formatting, game icon lookup (`steam_icon`: the top-level `<40 hex>.jpg` 32x32 file in `<steam root>/appcache/librarycache/<appid>/`; other art there has fixed names or sits in hex-named subfolders). Unit tests live here.
+- `data/*.desktop`: desktop entry. The portal ties shortcuts to the app ID `io.github.SusieeTheLinuxUser.Glasspane`.
+- `src/web.rs` + `data/panel.html`: the HTML info box. Rust pushes a `PanelData` JSON (serde_json, so text is escaped) into `window.glasspane.update()` on every refresh; the page sets text with `textContent` only. Panels are local-only: ephemeral network session, a CSP meta tag (`default-src 'none'`, images only as `data:` URIs, so the Steam icon is base64-inlined), and `decide-policy` blocks every navigation except the initial `about:blank` page and every new window. Keep it that way: no remote URLs in panels.
+
+## Build and run
+
+- Arch deps: `sudo pacman -S --needed gtk4 gtk4-layer-shell webkitgtk-6.0`.
+- `cargo build --release`, then `install -Dm755 target/release/glasspane ~/.local/bin/glasspane` (the desktop entry runs `glasspane` from `PATH`).
+- `install -Dm644 data/io.github.SusieeTheLinuxUser.Glasspane.desktop ~/.local/share/applications/io.github.SusieeTheLinuxUser.Glasspane.desktop` so the portal can match the app ID and the launcher shows Glasspane.
+- Run `glasspane` from a Plasma Wayland session (or pick it in the app launcher).
+- First run: KDE asks to confirm the shortcuts (defaults **Shift+F2** interactive panel, **Shift+F3** pin HUD). A newly added shortcut triggers that confirm once more. Change it later in System Settings → Shortcuts → Glasspane.
+- Agents: never launch the overlay on the user's desktop. Build and test headless (`nice -n 19 cargo test`).
+- CI (`.github/workflows/ci.yml`) runs fmt, clippy and tests in an `archlinux` container because Ubuntu 24.04 has no gtk4-layer-shell package. `ci-ok` is the required check.
+
 ## Branches
 
 `dev` is the default branch and every PR goes into it. `main` is prod; a release is a PR from `dev` into `main`. Squash or merge commits are both fine.
 
 ## Status
 
-- 2026-12-02: repo created. Milestone 1 (proof of concept) not started.
+- 2026-12-02: repo created.
+- 2026-12-02: milestone 1 (proof of concept) code done: click-through overlay, Shift+F2 toggles a panel showing "Game · 2h 13m". Not yet tried on a real desktop.
+  - Session time = since the game's earliest process started (`/proc/<pid>/stat`), so it survives overlay restarts.
+  - Known gaps: Escape also closes interactive mode.
+- 2026-12-02: milestone 1 tested live in Deadlock by the user: works.
+- 2026-12-02: milestone 2 pinned HUD: Shift+F3 pins the info box as a click-through HUD (no dimming, all input goes to the game). The pinned state survives restarts.
+- 2026-12-02: play time history: sessions are tracked every 30 s even while the panel is hidden; the info box shows "Today … · This week …" for the running game.
+- 2026-12-02: nicer info box: game icon (from the Steam library cache) next to the name, "Session …" and "Today … · This week …". The icon is loaded once per game; if Steam has not cached it yet, it shows from the next game launch.
+- 2026-12-02: milestone 3 first HTML panel: the info box is rendered by WebKitGTK 6 from a local page fed by Rust, with the native box as fallback. Not yet tried on a real desktop.
+- 2026-12-02: monitor setting: `[display] monitor = DP-1` in config.ini picks the output. Following the game's monitor automatically is not possible: Wayland does not tell other apps which output a window is on (it would need a KWin script).
+- 2026-12-04: bug sweep: the HTML panel title is one line with an ellipsis (a wrapped title pushed the totals out of the fixed 110 px view); SIGTERM/SIGINT now quit cleanly so the last play time is saved. Open question, not checked on a real desktop: whether Escape still reaches the window's key controller while the WebView has keyboard focus.
+- 2026-12-05: bug sweep: Wine games whose truncated `comm` is cut mid-UTF-8 character are detected again (`stat`/`comm` read as bytes, converted lossily); a backwards clock step can no longer store an inverted session that let a later session overlap; the overlay now logs and quits when the shortcut portal closes its session instead of running on with dead hotkeys.
+- 2026-12-06: release 0.1.0 review fixes: Escape is caught in the capture phase, so a focused WebView cannot swallow it (still not checked on a real desktop); the shortcut portal streams are subscribed before binding and missing bound shortcuts are logged; saving `pinned` writes through a symlinked config.ini; week start is right on a day whose midnight DST skips.

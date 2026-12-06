@@ -2,7 +2,7 @@
 
 An in-game overlay for Linux, in the spirit of Overwolf. Press a hotkey and see-through panels show up on top of your game: stats, notes, timers, guides.
 
-**Status:** early. Nothing to install yet.
+**Status:** early proof of concept. See AGENTS.md for how to build and run it.
 
 ## How it works (plan)
 
@@ -13,4 +13,4 @@ An in-game overlay for Linux, in the spirit of Overwolf. Press a hotkey and see-
 
 ## License
 
-MIT
+MIT, see [LICENSE](LICENSE).

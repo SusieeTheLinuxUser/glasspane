@@ -1,0 +1,31 @@
+name: CI
+
+on:
+  push:
+    branches: [dev, main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    # Ubuntu 24.04 has no gtk4-layer-shell package, so build inside Arch (the first target distro).
+    container: archlinux:base-devel
+    steps:
+      - name: Install system deps
+        run: pacman -Syu --noconfirm --needed git rust gtk4 gtk4-layer-shell webkitgtk-6.0 pkgconf
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --check
+      - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo test
+
+  ci-ok:
+    if: always()
+    needs: [check]
+    runs-on: ubuntu-24.04
+    steps:
+      - name: All checks passed
+        run: test "${{ needs.check.result }}" = success

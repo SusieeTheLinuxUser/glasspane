@@ -1,0 +1,501 @@
+//! Glasspane: a click-through overlay on the Wayland `overlay` layer.
+//! Global shortcuts (XDG GlobalShortcuts portal): Shift+F2 toggles an interactive
+//! panel, Shift+F3 pins/unpins a click-through HUD.
+
+mod config;
+mod game;
+mod history;
+mod web;
+
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
+
+use ashpd::desktop::global_shortcuts::{GlobalShortcuts, NewShortcut};
+use futures_util::StreamExt;
+use gtk4::{self as gtk, cairo, gdk, glib, prelude::*};
+use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
+use webkit6::prelude::*;
+
+const APP_ID: &str = "io.github.SusieeTheLinuxUser.Glasspane";
+const SHORTCUT_ID: &str = "toggle";
+const DEFAULT_TRIGGER: &str = "SHIFT+F2";
+const PIN_SHORTCUT_ID: &str = "pin";
+const PIN_TRIGGER: &str = "SHIFT+F3";
+
+const CSS: &str = "
+window { background: transparent; }
+window.interactive { background: rgba(0, 0, 0, 0.35); }
+.panel {
+  background: rgba(20, 20, 28, 0.88);
+  color: #f2f2f7;
+  border-radius: 12px;
+  padding: 14px 22px;
+  font-size: 16px;
+}
+.pinned .panel { background: rgba(20, 20, 28, 0.6); }
+.panel .title { font-weight: bold; font-size: 20px; }
+.panel .dim { opacity: 0.75; font-size: 15px; }
+";
+
+fn main() -> glib::ExitCode {
+    let app = gtk::Application::builder().application_id(APP_ID).build();
+    app.connect_activate(build);
+    app.run()
+}
+
+struct Overlay {
+    window: gtk::ApplicationWindow,
+    panel: gtk::Box,
+    /// Native fallback box (the "panel" css class lives here now).
+    native: gtk::Box,
+    /// HTML info box; hidden until its page finished loading.
+    web_view: webkit6::WebView,
+    icon: gtk::Image,
+    title: gtk::Label,
+    session: gtk::Label,
+    totals: gtk::Label,
+    /// App id whose icon is currently loaded in `icon` (None = not loaded).
+    icon_app: Cell<Option<u32>>,
+    /// Icon of `icon_app` as a data: URI for the HTML panel.
+    icon_uri: RefCell<Option<String>>,
+    /// The HTML panel finished loading and is usable.
+    web_ready: Cell<bool>,
+    /// The HTML panel failed for good (load error or web process died).
+    web_failed: Cell<bool>,
+    /// Interactive: panel shown, dimmed, whole surface takes clicks and keys.
+    interactive: Cell<bool>,
+    /// Pinned: panel shown but still click-through (never takes clicks or keys).
+    pinned: Cell<bool>,
+    /// Play history, updated on every detection and saved every 30 s.
+    history: RefCell<history::History>,
+}
+
+impl Overlay {
+    /// Derives everything from the two flags: panel visible = interactive || pinned,
+    /// dimming + keyboard grab + full input region = interactive only.
+    fn apply(&self) {
+        let interactive = self.interactive.get();
+        let pinned = self.pinned.get();
+        if interactive || pinned {
+            self.refresh();
+        }
+        if interactive {
+            self.window.add_css_class("interactive");
+        } else {
+            self.window.remove_css_class("interactive");
+        }
+        if self.pinned_hud() {
+            self.window.add_css_class("pinned");
+        } else {
+            self.window.remove_css_class("pinned");
+        }
+        self.panel.set_visible(interactive || pinned);
+        self.window.set_keyboard_mode(if interactive {
+            KeyboardMode::Exclusive
+        } else {
+            KeyboardMode::None
+        });
+        set_input_region(&self.window, interactive);
+    }
+
+    fn refresh(&self) {
+        let data = match detect_and_record(&self.history) {
+            None => {
+                self.icon_app.set(None);
+                self.icon_uri.replace(None);
+                self.icon.set_visible(false);
+                self.title.set_text("No game detected");
+                self.session.set_text("");
+                self.session.set_visible(false);
+                self.totals.set_text("");
+                self.totals.set_visible(false);
+                web::PanelData {
+                    title: "No game detected".to_string(),
+                    session: None,
+                    totals: None,
+                    icon: None,
+                    pinned: self.pinned_hud(),
+                }
+            }
+            Some(g) => {
+                let now = unix_now();
+                let now_local = local_date_time(now);
+                let (today, week) = {
+                    let h = self.history.borrow();
+                    (
+                        h.total_between(&g.name, g.app_id, history::today_start(&now_local), now),
+                        h.total_between(&g.name, g.app_id, history::week_start(&now_local), now),
+                    )
+                };
+                // Reload the icon only when the game changes.
+                if self.icon_app.get() != g.app_id {
+                    self.icon_app.set(g.app_id);
+                    let path = g.app_id.and_then(game::steam_icon);
+                    self.icon_uri
+                        .replace(path.as_deref().and_then(web::icon_data_uri));
+                    match path {
+                        Some(path) => {
+                            self.icon.set_from_file(Some(path));
+                            self.icon.set_visible(true);
+                        }
+                        None => self.icon.set_visible(false),
+                    }
+                }
+                let session_text = format!("Session {}", game::format_elapsed(g.elapsed_secs));
+                let totals_text = format!(
+                    "Today {} · This week {}",
+                    game::format_elapsed(today as u64),
+                    game::format_elapsed(week as u64),
+                );
+                self.title.set_text(&g.name);
+                self.session.set_text(&session_text);
+                self.session.set_visible(true);
+                self.totals.set_text(&totals_text);
+                self.totals.set_visible(true);
+                web::PanelData {
+                    title: g.name.clone(),
+                    session: Some(session_text),
+                    totals: Some(totals_text),
+                    icon: self.icon_uri.borrow().clone(),
+                    pinned: self.pinned_hud(),
+                }
+            }
+        };
+        if self.web_ready.get() {
+            let script = web::update_script(&data);
+            self.web_view.evaluate_javascript(
+                &script,
+                None,
+                None,
+                None::<&gtk::gio::Cancellable>,
+                |_| {},
+            );
+        }
+    }
+
+    /// Pinned look (lighter box): pinned and not interactive, same as the native css class.
+    fn pinned_hud(&self) -> bool {
+        self.pinned.get() && !self.interactive.get()
+    }
+
+    /// The HTML panel is unusable for the rest of the run: show the native box again.
+    fn web_fallback(&self) {
+        self.web_ready.set(false);
+        self.web_failed.set(true);
+        self.web_view.set_visible(false);
+        self.native.set_visible(true);
+    }
+}
+
+/// Current unix time in seconds.
+fn unix_now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+/// `now` as a DateTime in the local timezone (UTC fallback).
+fn local_date_time(now: i64) -> glib::DateTime {
+    glib::DateTime::from_unix_local(now)
+        .unwrap_or_else(|_| glib::DateTime::from_unix_utc(now).expect("unix time in range"))
+}
+
+/// Detects the running game and records it in the history (start comes from
+/// /proc, so a session survives an overlay restart).
+fn detect_and_record(history: &RefCell<history::History>) -> Option<game::Game> {
+    let g = game::detect()?;
+    let now = unix_now();
+    let start = now - g.elapsed_secs as i64;
+    history
+        .borrow_mut()
+        .observe(now, Some((&g.name, g.app_id, start)));
+    Some(g)
+}
+
+/// `None` = the whole surface takes input; an empty region = fully click-through.
+fn set_input_region(window: &gtk::ApplicationWindow, whole: bool) {
+    if let Some(surface) = window.surface() {
+        surface.set_input_region((!whole).then(cairo::Region::create).as_ref());
+    }
+}
+
+/// Finds the connected monitor whose connector name matches `name` (e.g. "DP-1").
+/// `Err` holds the connected connector names, for the "not found" warning.
+fn find_monitor(name: &str) -> Result<gdk::Monitor, Vec<String>> {
+    let display = gdk::Display::default().expect("no display");
+    let monitors = display.monitors();
+    let mut connected = Vec::new();
+    for i in 0..monitors.n_items() {
+        let Some(monitor) = monitors
+            .item(i)
+            .and_then(|item| item.downcast::<gdk::Monitor>().ok())
+        else {
+            continue;
+        };
+        let connector = monitor.connector().unwrap_or_default();
+        if connector.as_str() == name {
+            return Ok(monitor);
+        }
+        connected.push(connector.to_string());
+    }
+    Err(connected)
+}
+
+fn build(app: &gtk::Application) {
+    // A second launch re-activates this instance; keep the one overlay we have.
+    if !app.windows().is_empty() {
+        return;
+    }
+    if !gtk4_layer_shell::is_supported() {
+        eprintln!("glasspane: this compositor has no wlr-layer-shell support (Wayland needed)");
+        app.quit();
+        return;
+    }
+
+    let css = gtk::CssProvider::new();
+    css.load_from_string(CSS);
+    gtk::style_context_add_provider_for_display(
+        &gdk::Display::default().expect("no display"),
+        &css,
+        gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
+    );
+
+    let window = gtk::ApplicationWindow::new(app);
+    window.init_layer_shell();
+    window.set_layer(Layer::Overlay);
+    window.set_namespace(Some("glasspane"));
+    // -1: cover the whole output, ignoring panels' reserved space.
+    window.set_exclusive_zone(-1);
+    for edge in [Edge::Top, Edge::Bottom, Edge::Left, Edge::Right] {
+        window.set_anchor(edge, true);
+    }
+    window.set_keyboard_mode(KeyboardMode::None);
+
+    // Info box: game icon on the left, title/session/totals stacked on the right.
+    let icon = gtk::Image::new();
+    icon.set_pixel_size(48);
+    icon.set_valign(gtk::Align::Center);
+    icon.set_visible(false);
+
+    let title = gtk::Label::new(None);
+    title.add_css_class("title");
+    let session = gtk::Label::new(None);
+    let totals = gtk::Label::new(None);
+    totals.add_css_class("dim");
+    for label in [&title, &session, &totals] {
+        label.set_halign(gtk::Align::Start);
+        label.set_xalign(0.0);
+    }
+
+    let text_box = gtk::Box::new(gtk::Orientation::Vertical, 2);
+    text_box.append(&title);
+    text_box.append(&session);
+    text_box.append(&totals);
+
+    let row = gtk::Box::new(gtk::Orientation::Horizontal, 14);
+    row.append(&icon);
+    row.append(&text_box);
+
+    // Outer box only positions and shows/hides; the "panel" look is either the
+    // native fallback box or the HTML page (webview) beside it.
+    let panel = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    panel.set_halign(gtk::Align::Center);
+    panel.set_valign(gtk::Align::Start);
+    panel.set_margin_top(48);
+
+    let native = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    native.add_css_class("panel");
+    native.append(&row);
+
+    let web_view = web::new_panel_view();
+    web_view.set_visible(false);
+
+    panel.append(&native);
+    panel.append(&web_view);
+    panel.set_visible(false);
+    window.set_child(Some(&panel));
+
+    let overlay = Rc::new(Overlay {
+        window,
+        panel,
+        native,
+        web_view,
+        icon,
+        title,
+        session,
+        totals,
+        icon_app: Cell::new(None),
+        icon_uri: RefCell::new(None),
+        web_ready: Cell::new(false),
+        web_failed: Cell::new(false),
+        interactive: Cell::new(false),
+        // A pinned HUD comes back after a restart.
+        pinned: Cell::new(config::load_pinned()),
+        history: RefCell::new(history::History::open_default()),
+    });
+    overlay.apply();
+
+    // The native box stays until the HTML page finished loading; if the web
+    // process dies or the load fails, the native box takes over for the run.
+    let o = overlay.clone();
+    overlay.web_view.connect_load_changed(move |view, event| {
+        // WebKit also emits Finished right after load-failed; stay on the native box then.
+        if event == webkit6::LoadEvent::Finished && !o.web_ready.get() && !o.web_failed.get() {
+            o.web_ready.set(true);
+            o.native.set_visible(false);
+            view.set_visible(true);
+            // Push the current data once the page can receive it.
+            o.refresh();
+        }
+    });
+    let o = overlay.clone();
+    overlay.web_view.connect_load_failed(move |_, _, uri, err| {
+        eprintln!("glasspane: HTML panel failed, using the native panel: {uri}: {err}");
+        o.web_fallback();
+        true
+    });
+    let o = overlay.clone();
+    overlay.web_view.connect_web_process_terminated(move |_, reason| {
+        eprintln!(
+            "glasspane: HTML panel failed, using the native panel: web process terminated ({reason:?})"
+        );
+        o.web_fallback();
+    });
+
+    // Persist the play history on shutdown, recording the running game first so
+    // the time since the last 30 s poll is not lost.
+    let o = overlay.clone();
+    app.connect_shutdown(move |_| {
+        detect_and_record(&o.history);
+        o.history.borrow_mut().save_if_dirty();
+    });
+
+    // GApplication ignores SIGTERM/SIGINT, so a logout or Ctrl+C would kill us
+    // without the shutdown save above. Quit cleanly instead (2 = SIGINT, 15 = SIGTERM).
+    // The handlers stay installed: removing the last one restores the default
+    // action, so a second Ctrl+C would kill us mid-save.
+    for signum in [2, 15] {
+        let app = app.clone();
+        glib_unix::unix_signal_add_local(signum, move || {
+            app.quit();
+            glib::ControlFlow::Continue
+        });
+    }
+
+    // The surface exists only after realize (and is recreated if outputs change):
+    // re-apply the mode, which starts as click-through (pinned HUDs stay click-through).
+    let o = overlay.clone();
+    overlay.window.connect_realize(move |_| o.apply());
+
+    // Place the overlay on the monitor named in the config, if any.
+    if let Some(name) = config::load_monitor() {
+        match find_monitor(&name) {
+            Ok(monitor) => overlay.window.set_monitor(Some(&monitor)),
+            Err(connected) => eprintln!(
+                "glasspane: monitor \"{name}\" not found, using the default; connected: {}",
+                connected.join(", ")
+            ),
+        }
+    }
+    overlay.window.present();
+
+    // Escape leaves interactive mode too, so the keyboard grab is never a trap.
+    let keys = gtk::EventControllerKey::new();
+    // Capture phase: the window sees Escape before a focused WebView can eat it.
+    keys.set_propagation_phase(gtk::PropagationPhase::Capture);
+    let o = overlay.clone();
+    keys.connect_key_pressed(move |_, key, _, _| {
+        if key == gdk::Key::Escape && o.interactive.get() {
+            o.interactive.set(false);
+            o.apply();
+            return glib::Propagation::Stop;
+        }
+        glib::Propagation::Proceed
+    });
+    overlay.window.add_controller(keys);
+
+    let o = overlay.clone();
+    glib::timeout_add_seconds_local(2, move || {
+        if o.interactive.get() || o.pinned.get() {
+            o.refresh();
+        }
+        glib::ControlFlow::Continue
+    });
+
+    // Track play time even while the panel is hidden; save every 30 s.
+    let o = overlay.clone();
+    glib::timeout_add_seconds_local(30, move || {
+        detect_and_record(&o.history);
+        o.history.borrow_mut().save_if_dirty();
+        glib::ControlFlow::Continue
+    });
+
+    let o = overlay.clone();
+    let app = app.clone();
+    glib::spawn_future_local(async move {
+        let dispatch = move |id: &str| match id {
+            SHORTCUT_ID => {
+                o.interactive.set(!o.interactive.get());
+                o.apply();
+            }
+            PIN_SHORTCUT_ID => {
+                o.pinned.set(!o.pinned.get());
+                config::save_pinned(o.pinned.get());
+                o.apply();
+            }
+            _ => {}
+        };
+        match listen_for_shortcut(dispatch).await {
+            Err(e) => eprintln!("glasspane: global shortcut portal failed: {e}"),
+            Ok(reason) => eprintln!("glasspane: global shortcut portal {reason}"),
+        }
+        app.quit();
+    });
+}
+
+async fn listen_for_shortcut(on_shortcut: impl Fn(&str)) -> ashpd::Result<&'static str> {
+    // Host (non-Flatpak) apps must tell the portal who they are; KDE keys shortcuts by app ID.
+    if let Err(e) = ashpd::register_host_app(APP_ID.parse()?).await {
+        eprintln!("glasspane: could not register app ID with the portal (continuing): {e}");
+    }
+    let portal = GlobalShortcuts::new().await?;
+    let session = portal.create_session(Default::default()).await?;
+    let shortcuts = [
+        NewShortcut::new(SHORTCUT_ID, "Toggle the Glasspane overlay")
+            .preferred_trigger(DEFAULT_TRIGGER),
+        NewShortcut::new(PIN_SHORTCUT_ID, "Pin or unpin the Glasspane HUD")
+            .preferred_trigger(PIN_TRIGGER),
+    ];
+    // Subscribe before binding so a signal sent right after the bind is not missed.
+    let activated = portal.receive_activated().await?;
+    let closed = session.receive_closed().await?;
+    let bound = portal
+        .bind_shortcuts(&session, &shortcuts, None, Default::default())
+        .await?
+        .response()?;
+    for id in [SHORTCUT_ID, PIN_SHORTCUT_ID] {
+        if !bound.shortcuts().iter().any(|s| s.id() == id) {
+            eprintln!(
+                "glasspane: the portal did not bind shortcut \"{id}\"; set it in System Settings -> Shortcuts"
+            );
+        }
+    }
+    futures_util::pin_mut!(activated, closed);
+    // Returns why listening stopped: the portal closed the session, or the
+    // activation stream ended (e.g. the D-Bus connection went away).
+    loop {
+        match futures_util::future::select(activated.next(), closed.next()).await {
+            futures_util::future::Either::Left((Some(event), _)) => {
+                on_shortcut(event.shortcut_id())
+            }
+            futures_util::future::Either::Left((None, _)) => {
+                return Ok("activation stream ended");
+            }
+            futures_util::future::Either::Right((Some(_), _)) => return Ok("closed the session"),
+            futures_util::future::Either::Right((None, _)) => {
+                return Ok("session signal stream ended");
+            }
+        }
+    }
+}

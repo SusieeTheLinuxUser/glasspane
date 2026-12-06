@@ -1,0 +1,61 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
+<title>Glasspane panel</title>
+<style>
+html, body { background: transparent; margin: 0; }
+body { font-family: system-ui, sans-serif; }
+#box {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  background: rgba(20, 20, 28, 0.88);
+  color: #f2f2f7;
+  border-radius: 12px;
+  padding: 14px 22px;
+}
+body.pinned #box { background: rgba(20, 20, 28, 0.6); }
+#icon { width: 48px; height: 48px; }
+#text { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+#title { font-weight: bold; font-size: 20px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+#session { font-size: 16px; }
+#totals { opacity: 0.75; font-size: 15px; }
+</style>
+</head>
+<body>
+<div id="box">
+  <img id="icon" alt="" hidden>
+  <div id="text">
+    <div id="title"></div>
+    <div id="session"></div>
+    <div id="totals"></div>
+  </div>
+</div>
+<script>
+window.glasspane = {
+  update: function (data) {
+    var title = document.getElementById('title');
+    var session = document.getElementById('session');
+    var totals = document.getElementById('totals');
+    var icon = document.getElementById('icon');
+    title.textContent = data.title || 'No game detected';
+    session.hidden = data.session == null;
+    if (data.session != null) session.textContent = data.session;
+    totals.hidden = data.totals == null;
+    if (data.totals != null) totals.textContent = data.totals;
+    if (data.icon && data.icon.indexOf('data:image/') === 0) {
+      icon.src = data.icon;
+      icon.hidden = false;
+    } else {
+      icon.removeAttribute('src');
+      icon.hidden = true;
+    }
+    document.body.classList.toggle('pinned', !!data.pinned);
+  }
+};
+window.glasspane.update({ title: 'No game detected', session: null, totals: null, icon: null, pinned: false });
+</script>
+</body>
+</html>
