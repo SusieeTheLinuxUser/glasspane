@@ -83,7 +83,13 @@ impl History {
     /// interval) extends that session: this covers the start time moving when
     /// a launcher process exits, and an overlay restart (the start comes from
     /// /proc). The start can also move earlier when an earlier process is only
-    /// seen in a later scan, but never before the previous session's end.
+    /// seen in a later scan — but only while the wall clock has not stepped
+    /// backwards since the last observation (`detect_and_record` derives start
+    /// from wall-clock now minus process uptime, so a backwards correction
+    /// would otherwise look like an earlier process start and inflate the
+    /// session). The adjusted start never goes before the previous session's
+    /// end (sessions never overlap) or past the session's own end (a stored
+    /// session is never inverted, even with legacy overlapping files).
     /// Anything else starts a new session whose start is clamped to at
     /// least the previous session's end, so sessions never overlap (a new
     /// session starts no earlier than the previous one ended).
@@ -100,9 +106,16 @@ impl History {
             && same_game(last, name, app_id)
             && start <= last.end.saturating_add(SAME_SESSION_SLACK_SECS)
         {
-            let end = last.end.max(now);
-            let start = last.start.min(start).max(prev_end);
-            if end != last.end || start != last.start {
+            let old_end = last.end;
+            let end = old_end.max(now);
+            // `end` tracks the last recorded `now`, so now < old_end means the
+            // wall clock stepped backwards: keep the recorded start then.
+            let start = if now >= old_end {
+                last.start.min(start).max(prev_end).min(end)
+            } else {
+                last.start
+            };
+            if end != old_end || start != last.start {
                 last.end = end;
                 last.start = start;
                 self.dirty = true;
@@ -201,12 +214,14 @@ fn write_sessions(path: &Path, sessions: &[Session]) -> std::io::Result<()> {
 /// `path` with its symlink chain followed to the final target: the first
 /// non-link, or the last link when the chain dangles. Relative targets resolve
 /// against the link's directory; an absolute target replaces the path. The
-/// limit matches the kernel's own (40); a longer or looping chain yields
-/// `None` so the caller can refuse instead of replacing an intermediate link.
+/// kernel resolves up to 40 links and fails with ELOOP on the 41st, so the
+/// loop follows 40 links and then checks the result once more; a longer or
+/// looping chain yields `None` so the caller can refuse instead of replacing
+/// an intermediate link.
 fn resolve_links(path: &Path) -> Option<PathBuf> {
     const MAX_LINKS: usize = 40;
     let mut current = path.to_path_buf();
-    for _ in 0..MAX_LINKS {
+    for _ in 0..=MAX_LINKS {
         match std::fs::read_link(&current) {
             Ok(target) => {
                 current = match current.parent() {
@@ -617,6 +632,48 @@ mod tests {
     }
 
     #[test]
+    fn observe_backwards_clock_step_does_not_move_start_earlier() {
+        let dir = temp_dir("clock-step-start");
+        let mut h = History::open(dir.join("sessions.jsonl"));
+        h.observe(10000, Some(("A", None, 9900)));
+        // The clock steps back one hour; uptime is unchanged, so the same
+        // process now reports start = now - uptime one hour earlier. That is a
+        // clock correction, not an earlier process: the session must not grow.
+        h.observe(6430, Some(("A", None, 6300)));
+        assert_eq!(h.sessions.len(), 1);
+        assert_eq!(
+            (h.sessions[0].start, h.sessions[0].end),
+            (9900, 10000),
+            "a wall-clock correction must not move the start earlier"
+        );
+        assert_eq!(h.total_between("A", None, 0, 20000), 100);
+        // Once the clock is past the recorded end again, a genuinely earlier
+        // process start is still picked up.
+        h.observe(10100, Some(("A", None, 9800)));
+        assert_eq!((h.sessions[0].start, h.sessions[0].end), (9800, 10100));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn observe_adjusted_start_is_capped_at_end_for_legacy_overlap() {
+        let dir = temp_dir("legacy-overlap");
+        let mut h = History::open(dir.join("sessions.jsonl"));
+        // A file written before the 2026-12-05 clamp can already overlap:
+        // A=[100,300], B=[200,250]. Observing B again must not store an
+        // inverted session.
+        h.sessions = vec![session("A", 100, 300), session("B", 200, 250)];
+        h.observe(260, Some(("B", None, 200)));
+        assert_eq!(h.sessions.len(), 2);
+        assert!(
+            h.sessions[1].start <= h.sessions[1].end,
+            "never inverted: {:?}",
+            h.sessions[1]
+        );
+        assert_eq!((h.sessions[1].start, h.sessions[1].end), (260, 260));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     #[cfg(unix)]
     fn save_writes_through_symlink_and_keeps_mode() {
         use std::os::unix::fs::PermissionsExt;
@@ -709,6 +766,35 @@ mod tests {
         let plain = dir.join("plain.jsonl");
         std::fs::write(&plain, b"").unwrap();
         assert_eq!(resolve_links(&plain).as_deref(), Some(plain.as_path()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn resolve_links_resolves_40_links_and_gives_up_on_41() {
+        let dir = temp_dir("depth");
+        // l0 -> l1 -> ... -> l39 -> target: 40 links, the kernel's own limit
+        // (ELOOP only on the 41st), so it must still resolve.
+        let target = dir.join("target");
+        std::fs::write(&target, b"").unwrap();
+        let mut prev = target.clone();
+        for i in (0..40).rev() {
+            let link = dir.join(format!("l{i}"));
+            std::os::unix::fs::symlink(prev.file_name().unwrap(), &link).unwrap();
+            prev = link;
+        }
+        assert_eq!(
+            resolve_links(&prev).as_deref(),
+            Some(target.as_path()),
+            "a 40-link chain is within the kernel's limit and must resolve"
+        );
+        // One more link on top: 41 links, past the kernel's limit.
+        let extra = dir.join("extra");
+        std::os::unix::fs::symlink("l0", &extra).unwrap();
+        assert!(
+            resolve_links(&extra).is_none(),
+            "a 41-link chain must give up, not replace an intermediate link"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
