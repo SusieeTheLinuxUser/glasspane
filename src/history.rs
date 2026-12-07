@@ -162,8 +162,13 @@ fn write_sessions(path: &Path, sessions: &[Session]) -> std::io::Result<()> {
     // the atomic rename does not replace a link with a plain file. Follow the
     // whole link chain (a dangling chain cannot be canonicalized); the rename
     // then lands on the final target and the intermediate links stay intact.
-    let resolved = resolve_links(path);
-    let path = resolved.as_deref().unwrap_or(path);
+    // A chain that loops or runs too deep is an error, never a replaced link.
+    let Some(resolved) = resolve_links(path) else {
+        return Err(std::io::Error::other(
+            "glasspane: play history path is a symlink chain that loops or is too deep",
+        ));
+    };
+    let path = resolved.as_path();
     let dir = path
         .parent()
         .filter(|d| !d.as_os_str().is_empty())
@@ -196,8 +201,8 @@ fn write_sessions(path: &Path, sessions: &[Session]) -> std::io::Result<()> {
 /// `path` with its symlink chain followed to the final target: the first
 /// non-link, or the last link when the chain dangles. Relative targets resolve
 /// against the link's directory; an absolute target replaces the path. The
-/// limit matches the kernel's own (40), so a symlink cycle yields `None` and
-/// the caller falls back to the original path.
+/// limit matches the kernel's own (40); a longer or looping chain yields
+/// `None` so the caller can refuse instead of replacing an intermediate link.
 fn resolve_links(path: &Path) -> Option<PathBuf> {
     const MAX_LINKS: usize = 40;
     let mut current = path.to_path_buf();
@@ -690,6 +695,20 @@ mod tests {
         );
         assert!(!dir.join("sessions.jsonl.tmp").exists());
         assert!(!dir.join("bridge.jsonl.tmp").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn resolve_links_gives_up_on_a_symlink_cycle() {
+        let dir = temp_dir("cycle");
+        let link = dir.join("loop.jsonl");
+        std::os::unix::fs::symlink(&link, &link).unwrap();
+        assert!(resolve_links(&link).is_none());
+        // A plain file resolves to itself.
+        let plain = dir.join("plain.jsonl");
+        std::fs::write(&plain, b"").unwrap();
+        assert_eq!(resolve_links(&plain).as_deref(), Some(plain.as_path()));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
