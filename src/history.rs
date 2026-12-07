@@ -83,11 +83,13 @@ impl History {
     /// interval) extends that session: this covers the start time moving when
     /// a launcher process exits, and an overlay restart (the start comes from
     /// /proc). The start can also move earlier when an earlier process is only
-    /// seen in a later scan — but only while the wall clock has not stepped
-    /// backwards since the last observation (`detect_and_record` derives start
-    /// from wall-clock now minus process uptime, so a backwards correction
-    /// would otherwise look like an earlier process start and inflate the
-    /// session). The adjusted start never goes before the previous session's
+    /// seen in a later scan — but only while `now` is at or past the session's
+    /// recorded end. `end` tracks the last recorded `now`, so after a clock
+    /// rollback later polls can still have `now < end` for a long time; during
+    /// that whole window the recorded start is kept (`detect_and_record`
+    /// derives start from wall-clock now minus process uptime, so a backwards
+    /// correction would otherwise look like an earlier process start and
+    /// inflate the session). The adjusted start never goes before the previous session's
     /// end (sessions never overlap) or past the session's own end (a stored
     /// session is never inverted, even with legacy overlapping files).
     /// Anything else starts a new session whose start is clamped to at
@@ -109,7 +111,8 @@ impl History {
             let old_end = last.end;
             let end = old_end.max(now);
             // `end` tracks the last recorded `now`, so now < old_end means the
-            // wall clock stepped backwards: keep the recorded start then.
+            // wall clock is behind the recorded end (after a rollback this can
+            // hold for many polls): keep the recorded start then.
             let start = if now >= old_end {
                 last.start.min(start).max(prev_end).min(end)
             } else {
@@ -647,6 +650,14 @@ mod tests {
             "a wall-clock correction must not move the start earlier"
         );
         assert_eq!(h.total_between("A", None, 0, 20000), 100);
+        // Later polls can still be below the recorded end after a rollback;
+        // the guard holds for all of them, not just the first poll.
+        h.observe(7000, Some(("A", None, 6800)));
+        assert_eq!(
+            (h.sessions[0].start, h.sessions[0].end),
+            (9900, 10000),
+            "the guard persists while now < recorded end"
+        );
         // Once the clock is past the recorded end again, a genuinely earlier
         // process start is still picked up.
         h.observe(10100, Some(("A", None, 9800)));
