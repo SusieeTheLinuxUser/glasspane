@@ -82,20 +82,29 @@ impl History {
     /// that started before the last session's end (plus slack for the poll
     /// interval) extends that session: this covers the start time moving when
     /// a launcher process exits, and an overlay restart (the start comes from
-    /// /proc). Anything else starts a new session whose start is clamped to at
+    /// /proc). The start can also move earlier when an earlier process is only
+    /// seen in a later scan, but never before the previous session's end.
+    /// Anything else starts a new session whose start is clamped to at
     /// least the previous session's end, so sessions never overlap (a new
     /// session starts no earlier than the previous one ended).
     pub fn observe(&mut self, now: i64, game: Option<(&str, Option<u32>, i64)>) {
         let Some((name, app_id, start)) = game else {
             return;
         };
+        // An earlier start must still not reach into the previous session.
+        let prev_end = match self.sessions.len() {
+            n if n >= 2 => self.sessions[n - 2].end,
+            _ => i64::MIN,
+        };
         if let Some(last) = self.sessions.last_mut()
             && same_game(last, name, app_id)
             && start <= last.end.saturating_add(SAME_SESSION_SLACK_SECS)
         {
             let end = last.end.max(now);
-            if end != last.end {
+            let start = last.start.min(start).max(prev_end);
+            if end != last.end || start != last.start {
                 last.end = end;
+                last.start = start;
                 self.dirty = true;
             }
             return;
@@ -149,6 +158,17 @@ fn same_game(session: &Session, name: &str, app_id: Option<u32>) -> bool {
 // ponytail: the whole file is rewritten on each save — fine for thousands of
 // sessions; switch to append-only if it ever grows huge.
 fn write_sessions(path: &Path, sessions: &[Session]) -> std::io::Result<()> {
+    // A symlinked history file (dotfiles) is written through to its target, so
+    // the atomic rename does not replace the link with a plain file. A dangling
+    // link cannot be canonicalized, so follow it one level by hand.
+    let resolved = std::fs::canonicalize(path).ok().or_else(|| {
+        let target = std::fs::read_link(path).ok()?;
+        Some(
+            path.parent()
+                .map_or(target.clone(), |dir| dir.join(&target)),
+        )
+    });
+    let path = resolved.as_deref().unwrap_or(path);
     let dir = path
         .parent()
         .filter(|d| !d.as_os_str().is_empty())
@@ -158,6 +178,14 @@ fn write_sessions(path: &Path, sessions: &[Session]) -> std::io::Result<()> {
     tmp_name.push(".tmp");
     let tmp = path.with_file_name(tmp_name);
     let mut file = std::fs::File::create(&tmp)?;
+    // Keep the existing file's mode: a 0600 history must not come back 0644.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Ok(meta) = std::fs::metadata(path) {
+            file.set_permissions(std::fs::Permissions::from_mode(meta.permissions().mode()))?;
+        }
+    }
     for session in sessions {
         let mut line = serde_json::to_string(session).map_err(std::io::Error::other)?;
         line.push('\n');
@@ -527,6 +555,91 @@ mod tests {
         h2.observe(2000, Some(("A", None, 1061)));
         assert_eq!(h2.sessions.len(), 2);
         assert_eq!((h2.sessions[1].start, h2.sessions[1].end), (1061, 2000));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn observe_moves_start_earlier_when_an_earlier_process_appears() {
+        let dir = temp_dir("start-earlier");
+        let mut h = History::open(dir.join("sessions.jsonl"));
+        h.observe(1000, Some(("A", None, 900)));
+        // A helper process with an earlier start is only seen in a later scan.
+        h.observe(1100, Some(("A", None, 850)));
+        assert_eq!(h.sessions.len(), 1);
+        assert_eq!((h.sessions[0].start, h.sessions[0].end), (850, 1100));
+        // A later start again does not move it back.
+        h.observe(1200, Some(("A", None, 950)));
+        assert_eq!((h.sessions[0].start, h.sessions[0].end), (850, 1200));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn observe_earlier_start_never_overlaps_previous_session() {
+        let dir = temp_dir("start-earlier-clamp");
+        let mut h = History::open(dir.join("sessions.jsonl"));
+        h.observe(200, Some(("A", None, 100)));
+        h.observe(300, Some(("B", None, 250)));
+        // B's earliest process is seen late, starting before A ended: the start
+        // moves earlier but is clamped to A's end, so sessions never overlap.
+        h.observe(400, Some(("B", None, 150)));
+        assert_eq!(h.sessions.len(), 2);
+        assert_eq!(
+            (h.sessions[1].start, h.sessions[1].end),
+            (200, 400),
+            "B starts no earlier than A ended"
+        );
+        assert_eq!(h.total_between("A", None, 0, 1000), 100);
+        assert_eq!(h.total_between("B", None, 0, 1000), 200);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn save_writes_through_symlink_and_keeps_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_dir("symlink-save");
+        let target = dir.join("dotfiles").join("sessions.jsonl");
+        std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+        std::fs::write(&target, "").unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let link = dir.join("sessions.jsonl");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let mut h = History::open(link.clone());
+        h.observe(1000, Some(("Deadlock", Some(1422450), 900)));
+        h.save_if_dirty();
+        assert!(
+            std::fs::symlink_metadata(&link).unwrap().is_symlink(),
+            "the rename must replace the target, not the link"
+        );
+        let text = std::fs::read_to_string(&target).unwrap();
+        assert!(text.contains("Deadlock"));
+        assert_eq!(
+            std::fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+            0o600,
+            "the history keeps its mode across a save"
+        );
+        // No .tmp left behind next to the link or the target.
+        assert!(!dir.join("sessions.jsonl.tmp").exists());
+        assert!(!target.with_file_name("sessions.jsonl.tmp").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn save_writes_through_dangling_symlink() {
+        let dir = temp_dir("dangling-save");
+        let target = dir.join("dotfiles").join("sessions.jsonl");
+        let link = dir.join("sessions.jsonl");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let mut h = History::open(link.clone());
+        h.observe(1000, Some(("Deadlock", Some(1422450), 900)));
+        h.save_if_dirty();
+        assert!(std::fs::symlink_metadata(&link).unwrap().is_symlink());
+        assert!(
+            std::fs::read_to_string(&target)
+                .unwrap()
+                .contains("Deadlock")
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

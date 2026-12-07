@@ -200,7 +200,8 @@ impl Overlay {
             pinned: self.pinned_hud(),
         };
         // The view is fixed-width and grows/shrinks with the rows, so added
-        // rows (another battery, say) are never clipped.
+        // rows (another battery, say) are never clipped; past the 480 px cap
+        // the gear page scrolls them.
         let height = web::gear_view_height(data.running, data.rows.len());
         if self.gear_height.get() != height {
             self.gear_height.set(height);

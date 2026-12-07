@@ -11,6 +11,12 @@ use std::time::{Duration, SystemTime};
 /// Rig Hub can leave an older (but still current) file behind.
 const STALE_AFTER: Duration = Duration::from_secs(10);
 
+/// An mtime this far ahead of `now` still counts as fresh: a small skew (NTP,
+/// filesystem timestamp granularity) must not make the file look stale.
+/// Anything larger is a real clock step backwards and falls through to the
+/// process check like any stale file.
+const MAX_FUTURE_SKEW: Duration = Duration::from_secs(5);
+
 /// Never read more than this from the status file; anything bigger is not ours.
 const MAX_BYTES: u64 = 1 << 20;
 
@@ -109,12 +115,17 @@ fn read_with(path: &Path, now: SystemTime, alive: impl FnOnce() -> bool) -> Opti
         return None;
     }
     let status = parse(&text)?;
-    // An mtime in the future (clock step) counts as fresh, not as stale.
+    // An mtime in the future counts as fresh only within a small skew; a real
+    // clock step backwards must not make an arbitrarily old file look live.
     let fresh = meta
         .modified()
         .ok()
-        .and_then(|m| now.duration_since(m).ok())
-        .is_none_or(|age| age < STALE_AFTER);
+        .is_some_and(|m| match now.duration_since(m) {
+            Ok(age) => age < STALE_AFTER,
+            Err(_) => m
+                .duration_since(now)
+                .is_ok_and(|skew| skew <= MAX_FUTURE_SKEW),
+        });
     if fresh || alive() { Some(status) } else { None }
 }
 
@@ -334,18 +345,38 @@ mod tests {
     }
 
     #[test]
-    fn read_counts_future_mtime_as_fresh() {
-        let dir = temp_dir("read-future");
+    fn read_counts_small_future_mtime_as_fresh() {
+        let dir = temp_dir("read-future-skew");
         let path = dir.join("rig-hub-status.json");
         std::fs::write(&path, MINIMAL).unwrap();
-        let future = SystemTime::now() + Duration::from_secs(60);
+        // A small skew (timestamp granularity, NTP) is still fresh.
+        let skewed = SystemTime::now() + Duration::from_secs(2);
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(skewed)
+            .unwrap();
+        assert!(read_with(&path, SystemTime::now(), || false).is_some());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn read_large_future_mtime_needs_a_live_process() {
+        let dir = temp_dir("read-future-step");
+        let path = dir.join("rig-hub-status.json");
+        std::fs::write(&path, MINIMAL).unwrap();
+        // A real clock step back (mtime an hour ahead of now): stale without a
+        // rig-hub process, live with one.
+        let future = SystemTime::now() + Duration::from_secs(3600);
         std::fs::File::options()
             .write(true)
             .open(&path)
             .unwrap()
             .set_modified(future)
             .unwrap();
-        assert!(read_with(&path, SystemTime::now(), || false).is_some());
+        assert!(read_with(&path, SystemTime::now(), || false).is_none());
+        assert!(read_with(&path, SystemTime::now(), || true).is_some());
         std::fs::remove_dir_all(&dir).ok();
     }
 
