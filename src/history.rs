@@ -159,15 +159,10 @@ fn same_game(session: &Session, name: &str, app_id: Option<u32>) -> bool {
 // sessions; switch to append-only if it ever grows huge.
 fn write_sessions(path: &Path, sessions: &[Session]) -> std::io::Result<()> {
     // A symlinked history file (dotfiles) is written through to its target, so
-    // the atomic rename does not replace the link with a plain file. A dangling
-    // link cannot be canonicalized, so follow it one level by hand.
-    let resolved = std::fs::canonicalize(path).ok().or_else(|| {
-        let target = std::fs::read_link(path).ok()?;
-        Some(
-            path.parent()
-                .map_or(target.clone(), |dir| dir.join(&target)),
-        )
-    });
+    // the atomic rename does not replace a link with a plain file. Follow the
+    // whole link chain (a dangling chain cannot be canonicalized); the rename
+    // then lands on the final target and the intermediate links stay intact.
+    let resolved = resolve_links(path);
     let path = resolved.as_deref().unwrap_or(path);
     let dir = path
         .parent()
@@ -196,6 +191,29 @@ fn write_sessions(path: &Path, sessions: &[Session]) -> std::io::Result<()> {
     // fsync the directory too, so the rename itself survives a power cut.
     std::fs::File::open(dir)?.sync_all()?;
     Ok(())
+}
+
+/// `path` with its symlink chain followed to the final target: the first
+/// non-link, or the last link when the chain dangles. Relative targets resolve
+/// against the link's directory; an absolute target replaces the path. The
+/// limit matches the kernel's own (40), so a symlink cycle yields `None` and
+/// the caller falls back to the original path.
+fn resolve_links(path: &Path) -> Option<PathBuf> {
+    const MAX_LINKS: usize = 40;
+    let mut current = path.to_path_buf();
+    for _ in 0..MAX_LINKS {
+        match std::fs::read_link(&current) {
+            Ok(target) => {
+                current = match current.parent() {
+                    Some(dir) if !dir.as_os_str().is_empty() => dir.join(target),
+                    _ => target,
+                };
+            }
+            // Not a link (or unreadable): this is the final target.
+            Err(_) => return Some(current),
+        }
+    }
+    None
 }
 
 /// Unix time of midnight at the start of `now_local`'s day, in `now_local`'s
@@ -640,6 +658,38 @@ mod tests {
                 .unwrap()
                 .contains("Deadlock")
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn save_follows_a_dangling_link_chain_to_the_final_target() {
+        let dir = temp_dir("chain-save");
+        // sessions.jsonl -> bridge.jsonl -> dotfiles/sessions.jsonl (missing).
+        let final_target = dir.join("dotfiles").join("sessions.jsonl");
+        let bridge = dir.join("bridge.jsonl");
+        let link = dir.join("sessions.jsonl");
+        std::os::unix::fs::symlink(&final_target, &bridge).unwrap();
+        std::os::unix::fs::symlink(&bridge, &link).unwrap();
+        let mut h = History::open(link.clone());
+        h.observe(1000, Some(("Deadlock", Some(1422450), 900)));
+        h.save_if_dirty();
+        // Both links survive; the rename landed on the final target only.
+        assert!(
+            std::fs::symlink_metadata(&link).unwrap().is_symlink(),
+            "the first link must stay a link"
+        );
+        assert!(
+            std::fs::symlink_metadata(&bridge).unwrap().is_symlink(),
+            "the middle link must stay a link"
+        );
+        assert!(
+            std::fs::read_to_string(&final_target)
+                .unwrap()
+                .contains("Deadlock")
+        );
+        assert!(!dir.join("sessions.jsonl.tmp").exists());
+        assert!(!dir.join("bridge.jsonl.tmp").exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
