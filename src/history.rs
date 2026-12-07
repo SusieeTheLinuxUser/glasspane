@@ -190,48 +190,62 @@ fn write_sessions(path: &Path, sessions: &[Session]) -> std::io::Result<()> {
         .filter(|d| !d.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
     std::fs::create_dir_all(dir)?;
-    // The tmp file gets a pid-suffixed name and is created exclusively
+    // The tmp file gets a unique name and is created exclusively
     // (O_CREAT|O_EXCL): a plain <name>.tmp could collide with a symlink (say
-    // the chain sessions.jsonl -> target.tmp -> target), and File::create
-    // would follow that link and truncate the real target before the rename.
-    let mut tmp_name = path.file_name().unwrap_or_default().to_owned();
-    tmp_name.push(format!(".{}.tmp", std::process::id()));
-    let tmp = path.with_file_name(&tmp_name);
-    let mut file = match std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&tmp)
-    {
-        Ok(file) => file,
-        // A leftover tmp from a crashed save of this same process: remove the
-        // entry (a symlink is removed itself, never followed) and retry once.
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-            let _ = std::fs::remove_file(&tmp);
-            std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&tmp)?
+    // the chain sessions.jsonl -> target.<pid>.0.tmp -> target), and
+    // File::create would follow that link and truncate the real target before
+    // the rename. On collision, try the next name; an occupied pathname is
+    // never removed here — only a tmp file this save created is cleaned up.
+    let base = path.file_name().unwrap_or_default().to_owned();
+    let mut created = None;
+    for attempt in 0..16 {
+        let mut tmp_name = base.clone();
+        tmp_name.push(format!(".{}.{attempt}.tmp", std::process::id()));
+        let candidate = path.with_file_name(&tmp_name);
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(file) => {
+                created = Some((candidate, file));
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
         }
-        Err(e) => return Err(e),
+    }
+    let Some((tmp, mut file)) = created else {
+        return Err(std::io::Error::other(
+            "glasspane: no free temporary name for the play history save",
+        ));
     };
-    // Keep the existing file's mode: a 0600 history must not come back 0644.
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        if let Ok(meta) = std::fs::metadata(path) {
-            file.set_permissions(std::fs::Permissions::from_mode(meta.permissions().mode()))?;
+    let outcome = (|file: &mut std::fs::File| -> std::io::Result<()> {
+        // Keep the existing file's mode: a 0600 history must not come back 0644.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if let Ok(meta) = std::fs::metadata(path) {
+                file.set_permissions(std::fs::Permissions::from_mode(meta.permissions().mode()))?;
+            }
         }
+        for session in sessions {
+            let mut line = serde_json::to_string(session).map_err(std::io::Error::other)?;
+            line.push('\n');
+            file.write_all(line.as_bytes())?;
+        }
+        file.sync_all()?;
+        std::fs::rename(&tmp, path)?;
+        // fsync the directory too, so the rename itself survives a power cut.
+        std::fs::File::open(dir)?.sync_all()?;
+        Ok(())
+    })(&mut file);
+    if outcome.is_err() {
+        // Remove only the tmp file this save created (the rename may already
+        // have consumed it; then this is a no-op).
+        let _ = std::fs::remove_file(&tmp);
     }
-    for session in sessions {
-        let mut line = serde_json::to_string(session).map_err(std::io::Error::other)?;
-        line.push('\n');
-        file.write_all(line.as_bytes())?;
-    }
-    file.sync_all()?;
-    std::fs::rename(&tmp, path)?;
-    // fsync the directory too, so the rename itself survives a power cut.
-    std::fs::File::open(dir)?.sync_all()?;
-    Ok(())
+    outcome
 }
 
 /// `path` with its symlink chain followed to the final target: the first
@@ -831,6 +845,36 @@ mod tests {
         assert!(
             !text.contains("old history"),
             "the target is replaced by the rename, not truncated in place"
+        );
+        assert!(leftover_tmps(&dir).is_empty(), "no tmp file left behind");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn save_tries_another_tmp_name_on_collision_and_keeps_the_link() {
+        let dir = temp_dir("tmp-collision");
+        // sessions.jsonl -> target.<pid>.0.tmp -> target: the first candidate
+        // tmp name is occupied by an intermediate symlink. The save must try
+        // the next name and must not remove the occupied pathname.
+        let target = dir.join("target");
+        std::fs::write(&target, "").unwrap();
+        let occupied = dir.join(format!("target.{}.0.tmp", std::process::id()));
+        std::os::unix::fs::symlink("target", &occupied).unwrap();
+        let link = dir.join("sessions.jsonl");
+        std::os::unix::fs::symlink(&occupied, &link).unwrap();
+        let mut h = History::open(link.clone());
+        h.observe(1000, Some(("Deadlock", Some(1422450), 900)));
+        h.save_if_dirty();
+        assert!(std::fs::symlink_metadata(&link).unwrap().is_symlink());
+        assert!(
+            std::fs::symlink_metadata(&occupied).unwrap().is_symlink(),
+            "the occupied tmp pathname must not be removed"
+        );
+        assert!(
+            std::fs::read_to_string(&target)
+                .unwrap()
+                .contains("Deadlock")
         );
         assert!(leftover_tmps(&dir).is_empty(), "no tmp file left behind");
         let _ = std::fs::remove_dir_all(&dir);
