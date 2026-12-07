@@ -190,10 +190,30 @@ fn write_sessions(path: &Path, sessions: &[Session]) -> std::io::Result<()> {
         .filter(|d| !d.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
     std::fs::create_dir_all(dir)?;
+    // The tmp file gets a pid-suffixed name and is created exclusively
+    // (O_CREAT|O_EXCL): a plain <name>.tmp could collide with a symlink (say
+    // the chain sessions.jsonl -> target.tmp -> target), and File::create
+    // would follow that link and truncate the real target before the rename.
     let mut tmp_name = path.file_name().unwrap_or_default().to_owned();
-    tmp_name.push(".tmp");
-    let tmp = path.with_file_name(tmp_name);
-    let mut file = std::fs::File::create(&tmp)?;
+    tmp_name.push(format!(".{}.tmp", std::process::id()));
+    let tmp = path.with_file_name(&tmp_name);
+    let mut file = match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp)
+    {
+        Ok(file) => file,
+        // A leftover tmp from a crashed save of this same process: remove the
+        // entry (a symlink is removed itself, never followed) and retry once.
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            let _ = std::fs::remove_file(&tmp);
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp)?
+        }
+        Err(e) => return Err(e),
+    };
     // Keep the existing file's mode: a 0600 history must not come back 0644.
     #[cfg(unix)]
     {
@@ -292,6 +312,23 @@ mod tests {
             start,
             end,
         }
+    }
+
+    /// Non-symlink entries of `dir` whose name ends in ".tmp" (leftover tmp files).
+    fn leftover_tmps(dir: &Path) -> Vec<std::ffi::OsString> {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| {
+                e.file_name().to_string_lossy().ends_with(".tmp")
+                    && !e
+                        .path()
+                        .symlink_metadata()
+                        .map(|m| m.is_symlink())
+                        .unwrap_or(false)
+            })
+            .map(|e| e.file_name())
+            .collect()
     }
 
     #[test]
@@ -408,7 +445,7 @@ mod tests {
         h.observe(2000, Some(("Other", None, 1900)));
         h.save_if_dirty();
         // No .tmp file is left behind.
-        assert!(!dir.join("sessions.jsonl.tmp").exists());
+        assert!(leftover_tmps(&dir).is_empty(), "no tmp file left behind");
         // app_id is omitted when None.
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(text.lines().next().unwrap().contains("\"app_id\":1422450"));
@@ -709,9 +746,9 @@ mod tests {
             0o600,
             "the history keeps its mode across a save"
         );
-        // No .tmp left behind next to the link or the target.
-        assert!(!dir.join("sessions.jsonl.tmp").exists());
-        assert!(!target.with_file_name("sessions.jsonl.tmp").exists());
+        // No tmp file left behind next to the link or the target.
+        assert!(leftover_tmps(&dir).is_empty());
+        assert!(leftover_tmps(target.parent().unwrap()).is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -761,8 +798,41 @@ mod tests {
                 .unwrap()
                 .contains("Deadlock")
         );
-        assert!(!dir.join("sessions.jsonl.tmp").exists());
-        assert!(!dir.join("bridge.jsonl.tmp").exists());
+        assert!(leftover_tmps(&dir).is_empty());
+        assert!(leftover_tmps(final_target.parent().unwrap()).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn save_does_not_truncate_through_a_tmp_named_symlink_in_the_chain() {
+        let dir = temp_dir("tmp-named-link");
+        // sessions.jsonl -> target.tmp -> target: with the old fixed
+        // "<name>.tmp" tmp name, File::create would follow the intermediate
+        // link and truncate the real target. The pid-suffixed exclusive
+        // create must leave the whole chain intact.
+        let target = dir.join("target");
+        std::fs::write(&target, "old history\n").unwrap();
+        std::os::unix::fs::symlink("target", dir.join("target.tmp")).unwrap();
+        let link = dir.join("sessions.jsonl");
+        std::os::unix::fs::symlink("target.tmp", &link).unwrap();
+        let mut h = History::open(link.clone());
+        h.observe(1000, Some(("Deadlock", Some(1422450), 900)));
+        h.save_if_dirty();
+        assert!(std::fs::symlink_metadata(&link).unwrap().is_symlink());
+        assert!(
+            std::fs::symlink_metadata(dir.join("target.tmp"))
+                .unwrap()
+                .is_symlink(),
+            "the intermediate link must stay a link"
+        );
+        let text = std::fs::read_to_string(&target).unwrap();
+        assert!(text.contains("Deadlock"));
+        assert!(
+            !text.contains("old history"),
+            "the target is replaced by the rename, not truncated in place"
+        );
+        assert!(leftover_tmps(&dir).is_empty(), "no tmp file left behind");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
