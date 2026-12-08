@@ -82,20 +82,45 @@ impl History {
     /// that started before the last session's end (plus slack for the poll
     /// interval) extends that session: this covers the start time moving when
     /// a launcher process exits, and an overlay restart (the start comes from
-    /// /proc). Anything else starts a new session whose start is clamped to at
+    /// /proc). The start can also move earlier when an earlier process is only
+    /// seen in a later scan — but only while `now` is at or past the session's
+    /// recorded end. `end` tracks the last recorded `now`, so after a clock
+    /// rollback later polls can still have `now < end` for a long time; during
+    /// that whole window the recorded start is kept (`detect_and_record`
+    /// derives start from wall-clock now minus process uptime, so a backwards
+    /// correction would otherwise look like an earlier process start and
+    /// inflate the session). The adjusted start never goes before the previous session's
+    /// end (sessions never overlap) or past the session's own end (a stored
+    /// session is never inverted, even with legacy overlapping files).
+    /// Anything else starts a new session whose start is clamped to at
     /// least the previous session's end, so sessions never overlap (a new
     /// session starts no earlier than the previous one ended).
     pub fn observe(&mut self, now: i64, game: Option<(&str, Option<u32>, i64)>) {
         let Some((name, app_id, start)) = game else {
             return;
         };
+        // An earlier start must still not reach into the previous session.
+        let prev_end = match self.sessions.len() {
+            n if n >= 2 => self.sessions[n - 2].end,
+            _ => i64::MIN,
+        };
         if let Some(last) = self.sessions.last_mut()
             && same_game(last, name, app_id)
             && start <= last.end.saturating_add(SAME_SESSION_SLACK_SECS)
         {
-            let end = last.end.max(now);
-            if end != last.end {
+            let old_end = last.end;
+            let end = old_end.max(now);
+            // `end` tracks the last recorded `now`, so now < old_end means the
+            // wall clock is behind the recorded end (after a rollback this can
+            // hold for many polls): keep the recorded start then.
+            let start = if now >= old_end {
+                last.start.min(start).max(prev_end).min(end)
+            } else {
+                last.start
+            };
+            if end != old_end || start != last.start {
                 last.end = end;
+                last.start = start;
                 self.dirty = true;
             }
             return;
@@ -149,25 +174,103 @@ fn same_game(session: &Session, name: &str, app_id: Option<u32>) -> bool {
 // ponytail: the whole file is rewritten on each save — fine for thousands of
 // sessions; switch to append-only if it ever grows huge.
 fn write_sessions(path: &Path, sessions: &[Session]) -> std::io::Result<()> {
+    // A symlinked history file (dotfiles) is written through to its target, so
+    // the atomic rename does not replace a link with a plain file. Follow the
+    // whole link chain (a dangling chain cannot be canonicalized); the rename
+    // then lands on the final target and the intermediate links stay intact.
+    // A chain that loops or runs too deep is an error, never a replaced link.
+    let Some(resolved) = resolve_links(path) else {
+        return Err(std::io::Error::other(
+            "glasspane: play history path is a symlink chain that loops or is too deep",
+        ));
+    };
+    let path = resolved.as_path();
     let dir = path
         .parent()
         .filter(|d| !d.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
     std::fs::create_dir_all(dir)?;
-    let mut tmp_name = path.file_name().unwrap_or_default().to_owned();
-    tmp_name.push(".tmp");
-    let tmp = path.with_file_name(tmp_name);
-    let mut file = std::fs::File::create(&tmp)?;
-    for session in sessions {
-        let mut line = serde_json::to_string(session).map_err(std::io::Error::other)?;
-        line.push('\n');
-        file.write_all(line.as_bytes())?;
+    // The tmp file gets a unique name and is created exclusively
+    // (O_CREAT|O_EXCL): a plain <name>.tmp could collide with a symlink (say
+    // the chain sessions.jsonl -> target.<pid>.0.tmp -> target), and
+    // File::create would follow that link and truncate the real target before
+    // the rename. On collision, try the next name; an occupied pathname is
+    // never removed here — only a tmp file this save created is cleaned up.
+    let base = path.file_name().unwrap_or_default().to_owned();
+    let mut created = None;
+    for attempt in 0..16 {
+        let mut tmp_name = base.clone();
+        tmp_name.push(format!(".{}.{attempt}.tmp", std::process::id()));
+        let candidate = path.with_file_name(&tmp_name);
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(file) => {
+                created = Some((candidate, file));
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
     }
-    file.sync_all()?;
-    std::fs::rename(&tmp, path)?;
-    // fsync the directory too, so the rename itself survives a power cut.
-    std::fs::File::open(dir)?.sync_all()?;
-    Ok(())
+    let Some((tmp, mut file)) = created else {
+        return Err(std::io::Error::other(
+            "glasspane: no free temporary name for the play history save",
+        ));
+    };
+    let outcome = (|file: &mut std::fs::File| -> std::io::Result<()> {
+        // Keep the existing file's mode: a 0600 history must not come back 0644.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if let Ok(meta) = std::fs::metadata(path) {
+                file.set_permissions(std::fs::Permissions::from_mode(meta.permissions().mode()))?;
+            }
+        }
+        for session in sessions {
+            let mut line = serde_json::to_string(session).map_err(std::io::Error::other)?;
+            line.push('\n');
+            file.write_all(line.as_bytes())?;
+        }
+        file.sync_all()?;
+        std::fs::rename(&tmp, path)?;
+        // fsync the directory too, so the rename itself survives a power cut.
+        std::fs::File::open(dir)?.sync_all()?;
+        Ok(())
+    })(&mut file);
+    if outcome.is_err() {
+        // Remove only the tmp file this save created (the rename may already
+        // have consumed it; then this is a no-op).
+        let _ = std::fs::remove_file(&tmp);
+    }
+    outcome
+}
+
+/// `path` with its symlink chain followed to the final target: the first
+/// non-link, or the last link when the chain dangles. Relative targets resolve
+/// against the link's directory; an absolute target replaces the path. The
+/// kernel resolves up to 40 links and fails with ELOOP on the 41st, so the
+/// loop follows 40 links and then checks the result once more; a longer or
+/// looping chain yields `None` so the caller can refuse instead of replacing
+/// an intermediate link.
+fn resolve_links(path: &Path) -> Option<PathBuf> {
+    const MAX_LINKS: usize = 40;
+    let mut current = path.to_path_buf();
+    for _ in 0..=MAX_LINKS {
+        match std::fs::read_link(&current) {
+            Ok(target) => {
+                current = match current.parent() {
+                    Some(dir) if !dir.as_os_str().is_empty() => dir.join(target),
+                    _ => target,
+                };
+            }
+            // Not a link (or unreadable): this is the final target.
+            Err(_) => return Some(current),
+        }
+    }
+    None
 }
 
 /// Unix time of midnight at the start of `now_local`'s day, in `now_local`'s
@@ -223,6 +326,23 @@ mod tests {
             start,
             end,
         }
+    }
+
+    /// Non-symlink entries of `dir` whose name ends in ".tmp" (leftover tmp files).
+    fn leftover_tmps(dir: &Path) -> Vec<std::ffi::OsString> {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| {
+                e.file_name().to_string_lossy().ends_with(".tmp")
+                    && !e
+                        .path()
+                        .symlink_metadata()
+                        .map(|m| m.is_symlink())
+                        .unwrap_or(false)
+            })
+            .map(|e| e.file_name())
+            .collect()
     }
 
     #[test]
@@ -339,7 +459,7 @@ mod tests {
         h.observe(2000, Some(("Other", None, 1900)));
         h.save_if_dirty();
         // No .tmp file is left behind.
-        assert!(!dir.join("sessions.jsonl.tmp").exists());
+        assert!(leftover_tmps(&dir).is_empty(), "no tmp file left behind");
         // app_id is omitted when None.
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(text.lines().next().unwrap().contains("\"app_id\":1422450"));
@@ -527,6 +647,279 @@ mod tests {
         h2.observe(2000, Some(("A", None, 1061)));
         assert_eq!(h2.sessions.len(), 2);
         assert_eq!((h2.sessions[1].start, h2.sessions[1].end), (1061, 2000));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn observe_moves_start_earlier_when_an_earlier_process_appears() {
+        let dir = temp_dir("start-earlier");
+        let mut h = History::open(dir.join("sessions.jsonl"));
+        h.observe(1000, Some(("A", None, 900)));
+        // A helper process with an earlier start is only seen in a later scan.
+        h.observe(1100, Some(("A", None, 850)));
+        assert_eq!(h.sessions.len(), 1);
+        assert_eq!((h.sessions[0].start, h.sessions[0].end), (850, 1100));
+        // A later start again does not move it back.
+        h.observe(1200, Some(("A", None, 950)));
+        assert_eq!((h.sessions[0].start, h.sessions[0].end), (850, 1200));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn observe_earlier_start_never_overlaps_previous_session() {
+        let dir = temp_dir("start-earlier-clamp");
+        let mut h = History::open(dir.join("sessions.jsonl"));
+        h.observe(200, Some(("A", None, 100)));
+        h.observe(300, Some(("B", None, 250)));
+        // B's earliest process is seen late, starting before A ended: the start
+        // moves earlier but is clamped to A's end, so sessions never overlap.
+        h.observe(400, Some(("B", None, 150)));
+        assert_eq!(h.sessions.len(), 2);
+        assert_eq!(
+            (h.sessions[1].start, h.sessions[1].end),
+            (200, 400),
+            "B starts no earlier than A ended"
+        );
+        assert_eq!(h.total_between("A", None, 0, 1000), 100);
+        assert_eq!(h.total_between("B", None, 0, 1000), 200);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn observe_backwards_clock_step_does_not_move_start_earlier() {
+        let dir = temp_dir("clock-step-start");
+        let mut h = History::open(dir.join("sessions.jsonl"));
+        h.observe(10000, Some(("A", None, 9900)));
+        // The clock steps back one hour; uptime is unchanged, so the same
+        // process now reports start = now - uptime one hour earlier. That is a
+        // clock correction, not an earlier process: the session must not grow.
+        h.observe(6430, Some(("A", None, 6300)));
+        assert_eq!(h.sessions.len(), 1);
+        assert_eq!(
+            (h.sessions[0].start, h.sessions[0].end),
+            (9900, 10000),
+            "a wall-clock correction must not move the start earlier"
+        );
+        assert_eq!(h.total_between("A", None, 0, 20000), 100);
+        // Later polls can still be below the recorded end after a rollback;
+        // the guard holds for all of them, not just the first poll.
+        h.observe(7000, Some(("A", None, 6800)));
+        assert_eq!(
+            (h.sessions[0].start, h.sessions[0].end),
+            (9900, 10000),
+            "the guard persists while now < recorded end"
+        );
+        // Once the clock is past the recorded end again, a genuinely earlier
+        // process start is still picked up.
+        h.observe(10100, Some(("A", None, 9800)));
+        assert_eq!((h.sessions[0].start, h.sessions[0].end), (9800, 10100));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn observe_adjusted_start_is_capped_at_end_for_legacy_overlap() {
+        let dir = temp_dir("legacy-overlap");
+        let mut h = History::open(dir.join("sessions.jsonl"));
+        // A file written before the 2026-12-05 clamp can already overlap:
+        // A=[100,300], B=[200,250]. Observing B again must not store an
+        // inverted session.
+        h.sessions = vec![session("A", 100, 300), session("B", 200, 250)];
+        h.observe(260, Some(("B", None, 200)));
+        assert_eq!(h.sessions.len(), 2);
+        assert!(
+            h.sessions[1].start <= h.sessions[1].end,
+            "never inverted: {:?}",
+            h.sessions[1]
+        );
+        assert_eq!((h.sessions[1].start, h.sessions[1].end), (260, 260));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn save_writes_through_symlink_and_keeps_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_dir("symlink-save");
+        let target = dir.join("dotfiles").join("sessions.jsonl");
+        std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+        std::fs::write(&target, "").unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let link = dir.join("sessions.jsonl");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let mut h = History::open(link.clone());
+        h.observe(1000, Some(("Deadlock", Some(1422450), 900)));
+        h.save_if_dirty();
+        assert!(
+            std::fs::symlink_metadata(&link).unwrap().is_symlink(),
+            "the rename must replace the target, not the link"
+        );
+        let text = std::fs::read_to_string(&target).unwrap();
+        assert!(text.contains("Deadlock"));
+        assert_eq!(
+            std::fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+            0o600,
+            "the history keeps its mode across a save"
+        );
+        // No tmp file left behind next to the link or the target.
+        assert!(leftover_tmps(&dir).is_empty());
+        assert!(leftover_tmps(target.parent().unwrap()).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn save_writes_through_dangling_symlink() {
+        let dir = temp_dir("dangling-save");
+        let target = dir.join("dotfiles").join("sessions.jsonl");
+        let link = dir.join("sessions.jsonl");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let mut h = History::open(link.clone());
+        h.observe(1000, Some(("Deadlock", Some(1422450), 900)));
+        h.save_if_dirty();
+        assert!(std::fs::symlink_metadata(&link).unwrap().is_symlink());
+        assert!(
+            std::fs::read_to_string(&target)
+                .unwrap()
+                .contains("Deadlock")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn save_follows_a_dangling_link_chain_to_the_final_target() {
+        let dir = temp_dir("chain-save");
+        // sessions.jsonl -> bridge.jsonl -> dotfiles/sessions.jsonl (missing).
+        let final_target = dir.join("dotfiles").join("sessions.jsonl");
+        let bridge = dir.join("bridge.jsonl");
+        let link = dir.join("sessions.jsonl");
+        std::os::unix::fs::symlink(&final_target, &bridge).unwrap();
+        std::os::unix::fs::symlink(&bridge, &link).unwrap();
+        let mut h = History::open(link.clone());
+        h.observe(1000, Some(("Deadlock", Some(1422450), 900)));
+        h.save_if_dirty();
+        // Both links survive; the rename landed on the final target only.
+        assert!(
+            std::fs::symlink_metadata(&link).unwrap().is_symlink(),
+            "the first link must stay a link"
+        );
+        assert!(
+            std::fs::symlink_metadata(&bridge).unwrap().is_symlink(),
+            "the middle link must stay a link"
+        );
+        assert!(
+            std::fs::read_to_string(&final_target)
+                .unwrap()
+                .contains("Deadlock")
+        );
+        assert!(leftover_tmps(&dir).is_empty());
+        assert!(leftover_tmps(final_target.parent().unwrap()).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn save_does_not_truncate_through_a_tmp_named_symlink_in_the_chain() {
+        let dir = temp_dir("tmp-named-link");
+        // sessions.jsonl -> target.tmp -> target: with the old fixed
+        // "<name>.tmp" tmp name, File::create would follow the intermediate
+        // link and truncate the real target. The pid-suffixed exclusive
+        // create must leave the whole chain intact.
+        let target = dir.join("target");
+        std::fs::write(&target, "old history\n").unwrap();
+        std::os::unix::fs::symlink("target", dir.join("target.tmp")).unwrap();
+        let link = dir.join("sessions.jsonl");
+        std::os::unix::fs::symlink("target.tmp", &link).unwrap();
+        let mut h = History::open(link.clone());
+        h.observe(1000, Some(("Deadlock", Some(1422450), 900)));
+        h.save_if_dirty();
+        assert!(std::fs::symlink_metadata(&link).unwrap().is_symlink());
+        assert!(
+            std::fs::symlink_metadata(dir.join("target.tmp"))
+                .unwrap()
+                .is_symlink(),
+            "the intermediate link must stay a link"
+        );
+        let text = std::fs::read_to_string(&target).unwrap();
+        assert!(text.contains("Deadlock"));
+        assert!(
+            !text.contains("old history"),
+            "the target is replaced by the rename, not truncated in place"
+        );
+        assert!(leftover_tmps(&dir).is_empty(), "no tmp file left behind");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn save_tries_another_tmp_name_on_collision_and_keeps_the_link() {
+        let dir = temp_dir("tmp-collision");
+        // sessions.jsonl -> target.<pid>.0.tmp -> target: the first candidate
+        // tmp name is occupied by an intermediate symlink. The save must try
+        // the next name and must not remove the occupied pathname.
+        let target = dir.join("target");
+        std::fs::write(&target, "").unwrap();
+        let occupied = dir.join(format!("target.{}.0.tmp", std::process::id()));
+        std::os::unix::fs::symlink("target", &occupied).unwrap();
+        let link = dir.join("sessions.jsonl");
+        std::os::unix::fs::symlink(&occupied, &link).unwrap();
+        let mut h = History::open(link.clone());
+        h.observe(1000, Some(("Deadlock", Some(1422450), 900)));
+        h.save_if_dirty();
+        assert!(std::fs::symlink_metadata(&link).unwrap().is_symlink());
+        assert!(
+            std::fs::symlink_metadata(&occupied).unwrap().is_symlink(),
+            "the occupied tmp pathname must not be removed"
+        );
+        assert!(
+            std::fs::read_to_string(&target)
+                .unwrap()
+                .contains("Deadlock")
+        );
+        assert!(leftover_tmps(&dir).is_empty(), "no tmp file left behind");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn resolve_links_gives_up_on_a_symlink_cycle() {
+        let dir = temp_dir("cycle");
+        let link = dir.join("loop.jsonl");
+        std::os::unix::fs::symlink(&link, &link).unwrap();
+        assert!(resolve_links(&link).is_none());
+        // A plain file resolves to itself.
+        let plain = dir.join("plain.jsonl");
+        std::fs::write(&plain, b"").unwrap();
+        assert_eq!(resolve_links(&plain).as_deref(), Some(plain.as_path()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn resolve_links_resolves_40_links_and_gives_up_on_41() {
+        let dir = temp_dir("depth");
+        // l0 -> l1 -> ... -> l39 -> target: 40 links, the kernel's own limit
+        // (ELOOP only on the 41st), so it must still resolve.
+        let target = dir.join("target");
+        std::fs::write(&target, b"").unwrap();
+        let mut prev = target.clone();
+        for i in (0..40).rev() {
+            let link = dir.join(format!("l{i}"));
+            std::os::unix::fs::symlink(prev.file_name().unwrap(), &link).unwrap();
+            prev = link;
+        }
+        assert_eq!(
+            resolve_links(&prev).as_deref(),
+            Some(target.as_path()),
+            "a 40-link chain is within the kernel's limit and must resolve"
+        );
+        // One more link on top: 41 links, past the kernel's limit.
+        let extra = dir.join("extra");
+        std::os::unix::fs::symlink("l0", &extra).unwrap();
+        assert!(
+            resolve_links(&extra).is_none(),
+            "a 41-link chain must give up, not replace an intermediate link"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

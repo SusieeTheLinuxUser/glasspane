@@ -78,7 +78,8 @@ pub fn new_gear_view() -> webkit6::WebView {
 
 /// Height of the gear view for a payload, matching data/gear.html's CSS:
 /// 20 px padding + 18 px header + 4 px margin, then 18 px per row (16 px for the
-/// "Rig Hub not running" line). Capped so a huge row list cannot cover the screen.
+/// "Rig Hub not running" line). Capped so a huge row list cannot cover the
+/// screen; gear.html scrolls whatever does not fit under the cap.
 pub fn gear_view_height(running: bool, rows: usize) -> i32 {
     const PAD_HEAD_MARGIN: i32 = 20 + 18 + 4;
     const ROW: i32 = 18;
@@ -299,5 +300,16 @@ mod tests {
         assert!(!html.contains("http://"));
         assert!(!html.contains("https://"));
         assert!(!html.contains("innerHTML"));
+    }
+
+    #[test]
+    fn gear_html_scrolls_past_the_cap_and_centers_the_box() {
+        let html = include_str!("../data/gear.html");
+        // Rows past the 480 px view cap scroll inside #rows instead of being
+        // silently clipped (the view height is capped in gear_view_height).
+        assert!(html.contains("overflow-y: auto"));
+        // The 300 px box centers in the view's full width, under the 440 px
+        // info box the gear view sits in.
+        assert!(html.contains("margin: 0 auto"));
     }
 }
