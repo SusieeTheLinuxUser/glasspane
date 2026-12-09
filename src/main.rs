@@ -213,6 +213,11 @@ impl Overlay {
             self.window.remove_css_class("pinned");
         }
         self.panel.set_visible(interactive || pinned || stats);
+        // The stats view follows its own toggle even while the parent panel
+        // stays visible through pinned/interactive; it only shows once its
+        // page loaded and did not fail for good.
+        self.stats_view
+            .set_visible(stats && self.stats_ready.get() && !self.stats_failed.get());
         self.window.set_keyboard_mode(if interactive {
             KeyboardMode::Exclusive
         } else {
@@ -628,12 +633,12 @@ fn build(app: &gtk::Application) {
     // The stats panel has no native fallback either: if its page fails, hide
     // it for the rest of the run and keep the info and gear panels.
     let o = overlay.clone();
-    overlay.stats_view.connect_load_changed(move |view, event| {
+    overlay.stats_view.connect_load_changed(move |_, event| {
         if event == webkit6::LoadEvent::Finished && !o.stats_ready.get() && !o.stats_failed.get() {
             o.stats_ready.set(true);
-            view.set_visible(true);
-            // Push the current stats once the page can receive them.
-            o.refresh();
+            // apply() shows the view only when the stats toggle is on and
+            // pushes the current stats once the page can receive them.
+            o.apply();
         }
     });
     let o = overlay.clone();

@@ -214,9 +214,11 @@ impl History {
             };
             // Same clipping as total_between.
             let clipped = |from: i64| s.end.min(now).saturating_sub(s.start.max(from)).max(0);
-            entry.total += clipped(i64::MIN);
-            entry.today += clipped(today);
-            entry.week += clipped(week);
+            // Saturating like total_between: a legacy [i64::MIN, 0] session
+            // clips to i64::MAX, and adding more must not overflow.
+            entry.total = entry.total.saturating_add(clipped(i64::MIN));
+            entry.today = entry.today.saturating_add(clipped(today));
+            entry.week = entry.week.saturating_add(clipped(week));
         }
         out.sort_by(|a, b| b.total.cmp(&a.total).then_with(|| a.name.cmp(&b.name)));
         out
@@ -1112,6 +1114,24 @@ mod tests {
         h.sessions = vec![session("A", now - 100, now + 500)];
         let totals = h.per_game_totals(&now_local, now);
         assert_eq!(totals[0].total, 100, "total is clipped at now");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn per_game_totals_saturates_on_extreme_sessions() {
+        let dir = temp_dir("per-game-extreme");
+        let mut h = History::open(dir.join("sessions.jsonl"));
+        let tz = glib::TimeZone::utc();
+        let now_local = glib::DateTime::new(&tz, 2026, 12, 2, 15, 30, 0.0).unwrap();
+        let now = now_local.to_unix();
+        let today = today_start(&now_local);
+        // [i64::MIN, 0] clips to i64::MAX; adding the next session's 60 s must
+        // saturate, not panic (debug) or wrap negative (release).
+        h.sessions = vec![session("A", i64::MIN, 0), session("A", today, today + 60)];
+        let totals = h.per_game_totals(&now_local, now);
+        assert_eq!(totals.len(), 1);
+        assert_eq!(totals[0].total, i64::MAX);
+        assert_eq!(totals[0].today, 60, "the in-today session still counts");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
