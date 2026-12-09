@@ -23,20 +23,50 @@ const DEFAULT_TRIGGER: &str = "SHIFT+F2";
 const PIN_SHORTCUT_ID: &str = "pin";
 const PIN_TRIGGER: &str = "SHIFT+F3";
 
-const CSS: &str = "
-window { background: transparent; }
-window.interactive { background: rgba(0, 0, 0, 0.35); }
-.panel {
-  background: rgba(20, 20, 28, 0.88);
+/// The native panel CSS with the HUD opacity from config folded into the
+/// background alphas (the HTML pages scale their box alpha the same way).
+fn css_for(opacity: f64) -> String {
+    format!(
+        "
+window {{ background: transparent; }}
+window.interactive {{ background: rgba(0, 0, 0, {}); }}
+.panel {{
+  background: rgba(20, 20, 28, {});
   color: #f2f2f7;
   border-radius: 12px;
   padding: 14px 22px;
   font-size: 16px;
+}}
+.pinned .panel {{ background: rgba(20, 20, 28, {}); }}
+.panel .title {{ font-weight: bold; font-size: 20px; }}
+.panel .dim {{ opacity: 0.75; font-size: 15px; }}
+",
+        0.35 * opacity,
+        0.88 * opacity,
+        0.6 * opacity,
+    )
 }
-.pinned .panel { background: rgba(20, 20, 28, 0.6); }
-.panel .title { font-weight: bold; font-size: 20px; }
-.panel .dim { opacity: 0.75; font-size: 15px; }
-";
+
+/// Places the panel box inside the full-size window per the configured
+/// `[hud] position` (the window keeps all four edges anchored).
+fn apply_position(panel: &gtk::Box, position: config::HudPosition) {
+    use config::HudPosition::*;
+    const MARGIN: i32 = 48;
+    let (halign, valign, top, bottom, start, end) = match position {
+        TopCenter => (gtk::Align::Center, gtk::Align::Start, MARGIN, 0, 0, 0),
+        TopLeft => (gtk::Align::Start, gtk::Align::Start, MARGIN, 0, MARGIN, 0),
+        TopRight => (gtk::Align::End, gtk::Align::Start, MARGIN, 0, 0, MARGIN),
+        BottomCenter => (gtk::Align::Center, gtk::Align::End, 0, MARGIN, 0, 0),
+        BottomLeft => (gtk::Align::Start, gtk::Align::End, 0, MARGIN, MARGIN, 0),
+        BottomRight => (gtk::Align::End, gtk::Align::End, 0, MARGIN, 0, MARGIN),
+    };
+    panel.set_halign(halign);
+    panel.set_valign(valign);
+    panel.set_margin_top(top);
+    panel.set_margin_bottom(bottom);
+    panel.set_margin_start(start);
+    panel.set_margin_end(end);
+}
 
 fn main() -> glib::ExitCode {
     let app = gtk::Application::builder().application_id(APP_ID).build();
@@ -77,6 +107,8 @@ struct Overlay {
     interactive: Cell<bool>,
     /// Pinned: panel shown but still click-through (never takes clicks or keys).
     pinned: Cell<bool>,
+    /// HUD opacity from `[hud] opacity` (constant for the run).
+    opacity: f64,
     /// Play history, updated on every detection and saved every 30 s.
     history: RefCell<history::History>,
 }
@@ -125,6 +157,7 @@ impl Overlay {
                     session: None,
                     totals: None,
                     icon: None,
+                    opacity: self.opacity,
                     pinned: self.pinned_hud(),
                 }
             }
@@ -168,6 +201,7 @@ impl Overlay {
                     session: Some(session_text),
                     totals: Some(totals_text),
                     icon: self.icon_uri.borrow().clone(),
+                    opacity: self.opacity,
                     pinned: self.pinned_hud(),
                 }
             }
@@ -197,6 +231,7 @@ impl Overlay {
             running: status.is_some(),
             panel: status.as_ref().map_or(String::new(), |s| s.panel.clone()),
             rows: status.map_or_else(Vec::new, |s| s.rows),
+            opacity: self.opacity,
             pinned: self.pinned_hud(),
         };
         // The view is fixed-width and grows/shrinks with the rows, so added
@@ -301,8 +336,9 @@ fn build(app: &gtk::Application) {
         return;
     }
 
+    let opacity = config::load_opacity();
     let css = gtk::CssProvider::new();
-    css.load_from_string(CSS);
+    css.load_from_string(&css_for(opacity));
     gtk::style_context_add_provider_for_display(
         &gdk::Display::default().expect("no display"),
         &css,
@@ -348,9 +384,7 @@ fn build(app: &gtk::Application) {
     // Outer box only positions and shows/hides; the "panel" look is either the
     // native fallback box or the HTML page (webview) beside it.
     let panel = gtk::Box::new(gtk::Orientation::Vertical, 0);
-    panel.set_halign(gtk::Align::Center);
-    panel.set_valign(gtk::Align::Start);
-    panel.set_margin_top(48);
+    apply_position(&panel, config::load_position());
 
     let native = gtk::Box::new(gtk::Orientation::Vertical, 0);
     native.add_css_class("panel");
@@ -390,6 +424,7 @@ fn build(app: &gtk::Application) {
         interactive: Cell::new(false),
         // A pinned HUD comes back after a restart.
         pinned: Cell::new(config::load_pinned()),
+        opacity,
         history: RefCell::new(history::History::open_default()),
     });
     overlay.apply();

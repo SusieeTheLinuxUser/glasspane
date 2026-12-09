@@ -12,6 +12,9 @@ pub struct PanelData {
     pub session: Option<String>,
     pub totals: Option<String>,
     pub icon: Option<String>,
+    /// HUD opacity from config (`[hud] opacity`); the page scales its box
+    /// background alpha by this, 1.0 = the default look.
+    pub opacity: f64,
     pub pinned: bool,
 }
 
@@ -32,6 +35,8 @@ pub struct GearData {
     pub panel: String,
     /// (label, value) rows from Rig Hub's status file.
     pub rows: Vec<(String, String)>,
+    /// HUD opacity from config; the page scales its box background alpha.
+    pub opacity: f64,
     pub pinned: bool,
 }
 
@@ -146,6 +151,7 @@ mod tests {
             session: Some("Session 1h 2m".to_string()),
             totals: None,
             icon: None,
+            opacity: 0.5,
             pinned: true,
         };
         let script = update_script(&data);
@@ -157,6 +163,7 @@ mod tests {
         assert_eq!(back["title"], "Game </script> \"quoted\" \\ back");
         assert_eq!(back["session"], "Session 1h 2m");
         assert!(back["totals"].is_null());
+        assert_eq!(back["opacity"], 0.5);
         assert_eq!(back["pinned"], true);
     }
 
@@ -182,6 +189,8 @@ mod tests {
         assert!(!html.contains("http://"));
         assert!(!html.contains("https://"));
         assert!(!html.contains("innerHTML"));
+        // The box background alpha scales with the pushed opacity.
+        assert!(html.contains("data.opacity"));
     }
 
     #[test]
@@ -219,6 +228,7 @@ mod tests {
             session: None,
             totals: None,
             icon: None,
+            opacity: 1.0,
             pinned: false,
         };
         let script = update_script(&data);
@@ -247,6 +257,7 @@ mod tests {
                 ),
                 ("Liquid".to_string(), "42.5 °C".to_string()),
             ],
+            opacity: 1.0,
             pinned: true,
         };
         let script = gear_update_script(&data);
@@ -269,6 +280,7 @@ mod tests {
             running: false,
             panel: String::new(),
             rows: Vec::new(),
+            opacity: 1.0,
             pinned: false,
         };
         let script = gear_update_script(&data);
@@ -300,6 +312,8 @@ mod tests {
         assert!(!html.contains("http://"));
         assert!(!html.contains("https://"));
         assert!(!html.contains("innerHTML"));
+        // The box background alpha scales with the pushed opacity.
+        assert!(html.contains("data.opacity"));
     }
 
     #[test]
