@@ -164,10 +164,64 @@ impl History {
 }
 
 fn same_game(session: &Session, name: &str, app_id: Option<u32>) -> bool {
-    match (session.app_id, app_id) {
-        (Some(existing), Some(current)) => existing == current,
-        (None, None) => session.game == name,
+    same_identity(&session.game, session.app_id, name, app_id)
+}
+
+/// Whether two (name, app_id) pairs identify the same game: Steam games by
+/// app id, other games by name; a missing app id never matches a present one.
+pub fn same_identity(a_name: &str, a_app: Option<u32>, b_name: &str, b_app: Option<u32>) -> bool {
+    match (a_app, b_app) {
+        (Some(x), Some(y)) => x == y,
+        (None, None) => a_name == b_name,
         _ => false,
+    }
+}
+
+/// Play totals for one game.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GameTotal {
+    pub name: String,
+    pub app_id: Option<u32>,
+    pub today: i64,
+    pub week: i64,
+    pub total: i64,
+}
+
+impl History {
+    /// Per-game totals over the whole history: today and this week are
+    /// clipped to [today_start/week_start, now], total to [.., now]. Sorted
+    /// by total descending, then by name, so the panel order is stable.
+    pub fn per_game_totals(&self, now_local: &glib::DateTime, now: i64) -> Vec<GameTotal> {
+        let today = today_start(now_local);
+        let week = week_start(now_local);
+        let mut out: Vec<GameTotal> = Vec::new();
+        for s in &self.sessions {
+            let entry = match out
+                .iter_mut()
+                .find(|t| same_identity(&t.name, t.app_id, &s.game, s.app_id))
+            {
+                Some(entry) => entry,
+                None => {
+                    out.push(GameTotal {
+                        name: s.game.clone(),
+                        app_id: s.app_id,
+                        today: 0,
+                        week: 0,
+                        total: 0,
+                    });
+                    out.last_mut().expect("just pushed")
+                }
+            };
+            // Same clipping as total_between.
+            let clipped = |from: i64| s.end.min(now).saturating_sub(s.start.max(from)).max(0);
+            // Saturating like total_between: a legacy [i64::MIN, 0] session
+            // clips to i64::MAX, and adding more must not overflow.
+            entry.total = entry.total.saturating_add(clipped(i64::MIN));
+            entry.today = entry.today.saturating_add(clipped(today));
+            entry.week = entry.week.saturating_add(clipped(week));
+        }
+        out.sort_by(|a, b| b.total.cmp(&a.total).then_with(|| a.name.cmp(&b.name)));
+        out
     }
 }
 
@@ -969,6 +1023,115 @@ mod tests {
         // Matching presence still counts.
         assert_eq!(h.total_between("A", Some(10), 0, 1000), 100);
         assert_eq!(h.total_between("B", None, 0, 1000), 200);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn same_identity_matches_app_id_or_name() {
+        assert!(same_identity("A", Some(10), "A", Some(10)));
+        assert!(same_identity("A", Some(10), "Renamed", Some(10)));
+        assert!(!same_identity("A", Some(10), "A", Some(20)));
+        assert!(same_identity("A", None, "A", None));
+        assert!(!same_identity("A", None, "B", None));
+        assert!(!same_identity("A", Some(10), "A", None));
+        assert!(!same_identity("A", None, "A", Some(10)));
+    }
+
+    #[test]
+    fn per_game_totals_groups_sorts_and_clips() {
+        let dir = temp_dir("per-game");
+        let mut h = History::open(dir.join("sessions.jsonl"));
+        // Wednesday 2026-12-02 15:30 UTC; today starts 00:00 UTC, week Monday 2026-11-30.
+        let tz = glib::TimeZone::utc();
+        let now_local = glib::DateTime::new(&tz, 2026, 12, 2, 15, 30, 0.0).unwrap();
+        let now = now_local.to_unix();
+        let today = today_start(&now_local);
+        let week = week_start(&now_local);
+        assert!(week < today, "week starts before today");
+        h.sessions = vec![
+            // A: this morning (today + week + total) and earlier this week
+            // (week + total only, before today).
+            session("A", today + 100, today + 400), // 300 s today
+            session("A", week + 100, week + 1100),  // 1000 s, before today
+            // B: this afternoon, larger total.
+            Session {
+                game: "B".to_string(),
+                app_id: Some(7),
+                start: today + 1000,
+                end: today + 5000,
+            },
+            // Same name as B, different app id: a separate game.
+            Session {
+                game: "B".to_string(),
+                app_id: Some(8),
+                start: today + 6000,
+                end: today + 6100,
+            },
+        ];
+        let totals = h.per_game_totals(&now_local, now);
+        assert_eq!(totals.len(), 3);
+        // Sorted by total descending: B/7 (4000) first, then A (1300), then B/8 (100).
+        assert_eq!(totals[0].name, "B");
+        assert_eq!(totals[0].app_id, Some(7));
+        assert_eq!(
+            (totals[0].today, totals[0].week, totals[0].total),
+            (4000, 4000, 4000)
+        );
+        assert_eq!(totals[1].name, "A");
+        assert_eq!(
+            (totals[1].today, totals[1].week, totals[1].total),
+            (300, 1300, 1300)
+        );
+        assert_eq!(totals[2].app_id, Some(8));
+        assert_eq!(
+            (totals[2].today, totals[2].week, totals[2].total),
+            (100, 100, 100)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn per_game_totals_empty_history() {
+        let dir = temp_dir("per-game-empty");
+        let h = History::open(dir.join("sessions.jsonl"));
+        let tz = glib::TimeZone::utc();
+        let now_local = glib::DateTime::new(&tz, 2026, 12, 2, 15, 30, 0.0).unwrap();
+        assert!(
+            h.per_game_totals(&now_local, now_local.to_unix())
+                .is_empty()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn per_game_totals_clips_future_sessions_at_now() {
+        let dir = temp_dir("per-game-future");
+        let mut h = History::open(dir.join("sessions.jsonl"));
+        let tz = glib::TimeZone::utc();
+        let now_local = glib::DateTime::new(&tz, 2026, 12, 2, 15, 30, 0.0).unwrap();
+        let now = now_local.to_unix();
+        // A legacy/rolled-back file can hold a session reaching past now.
+        h.sessions = vec![session("A", now - 100, now + 500)];
+        let totals = h.per_game_totals(&now_local, now);
+        assert_eq!(totals[0].total, 100, "total is clipped at now");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn per_game_totals_saturates_on_extreme_sessions() {
+        let dir = temp_dir("per-game-extreme");
+        let mut h = History::open(dir.join("sessions.jsonl"));
+        let tz = glib::TimeZone::utc();
+        let now_local = glib::DateTime::new(&tz, 2026, 12, 2, 15, 30, 0.0).unwrap();
+        let now = now_local.to_unix();
+        let today = today_start(&now_local);
+        // [i64::MIN, 0] clips to i64::MAX; adding the next session's 60 s must
+        // saturate, not panic (debug) or wrap negative (release).
+        h.sessions = vec![session("A", i64::MIN, 0), session("A", today, today + 60)];
+        let totals = h.per_game_totals(&now_local, now);
+        assert_eq!(totals.len(), 1);
+        assert_eq!(totals[0].total, i64::MAX);
+        assert_eq!(totals[0].today, 60, "the in-today session still counts");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -1,0 +1,120 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
+<title>Glasspane stats panel</title>
+<style>
+html, body { background: transparent; margin: 0; height: 100%; overflow: hidden; }
+body { font-family: system-ui, sans-serif; }
+#box {
+  box-sizing: border-box;
+  width: 340px;
+  /* Center the 340px box in the view's full width, under the 440px info box. */
+  margin: 0 auto;
+  /* Fill the fixed-height view so #list can scroll past the 480px cap. */
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  background: rgba(20, 20, 28, 0.88);
+  color: #f2f2f7;
+  border-radius: 12px;
+  padding: 10px 14px;
+}
+body.pinned #box { background: rgba(20, 20, 28, 0.6); }
+#head { display: flex; justify-content: space-between; gap: 12px; font-weight: bold; font-size: 14px; line-height: 18px; }
+#clock { font-weight: normal; opacity: 0.75; }
+#list { margin-top: 4px; flex: 1; min-height: 0; overflow-y: auto; }
+.section { margin-top: 4px; font-size: 12px; line-height: 16px; opacity: 0.6; text-transform: uppercase; }
+.game { margin-top: 4px; }
+.game .name-row { display: flex; justify-content: space-between; gap: 12px; font-size: 13px; line-height: 18px; }
+.game .name { opacity: 0.9; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.game .total { font-weight: bold; white-space: nowrap; }
+.game.current .name-row { color: #7cc4ff; }
+.game .sub { font-size: 12px; line-height: 14px; opacity: 0.75; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.sys { display: flex; justify-content: space-between; gap: 12px; font-size: 13px; line-height: 18px; }
+.sys .label { opacity: 0.85; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.sys .value { font-weight: bold; white-space: nowrap; }
+#empty { margin-top: 4px; font-size: 13px; line-height: 16px; opacity: 0.75; }
+</style>
+</head>
+<body>
+<div id="box">
+  <div id="head"><span>Stats</span><span id="clock"></span></div>
+  <div id="list"></div>
+</div>
+<script>
+window.stats = {
+  update: function (data) {
+    var op = (typeof data.opacity === 'number' && isFinite(data.opacity)) ? data.opacity : 1;
+    var box = document.getElementById('box');
+    function paint() {
+      var base = document.body.classList.contains('pinned') ? 0.6 : 0.88;
+      box.style.background = 'rgba(20, 20, 28, ' + (base * op) + ')';
+    }
+    document.getElementById('clock').textContent = String(data.clock || '');
+    var list = document.getElementById('list');
+    list.textContent = '';
+    function section(label) {
+      var s = document.createElement('div');
+      s.className = 'section';
+      s.textContent = label;
+      list.appendChild(s);
+    }
+    function sysrow(label, value) {
+      var row = document.createElement('div');
+      row.className = 'sys';
+      var l = document.createElement('span');
+      l.className = 'label';
+      l.textContent = String(label);
+      var v = document.createElement('span');
+      v.className = 'value';
+      v.textContent = String(value);
+      row.appendChild(l);
+      row.appendChild(v);
+      list.appendChild(row);
+    }
+    section('Play time');
+    var games = data.games || [];
+    if (games.length === 0) {
+      var e = document.createElement('div');
+      e.id = 'empty';
+      e.textContent = 'No play history yet';
+      list.appendChild(e);
+    }
+    for (var i = 0; i < games.length; i++) {
+      var g = games[i];
+      var row = document.createElement('div');
+      row.className = 'game' + (g.current ? ' current' : '');
+      var top = document.createElement('div');
+      top.className = 'name-row';
+      var name = document.createElement('span');
+      name.className = 'name';
+      name.textContent = String(g.name);
+      var total = document.createElement('span');
+      total.className = 'total';
+      total.textContent = String(g.total);
+      top.appendChild(name);
+      top.appendChild(total);
+      var sub = document.createElement('div');
+      sub.className = 'sub';
+      sub.textContent = 'Today ' + String(g.today) + ' · This week ' + String(g.week);
+      row.appendChild(top);
+      row.appendChild(sub);
+      list.appendChild(row);
+    }
+    var system = data.system || [];
+    if (system.length > 0) {
+      section('System');
+      for (var j = 0; j < system.length; j++) {
+        sysrow(system[j][0], system[j][1]);
+      }
+    }
+    document.body.classList.toggle('pinned', !!data.pinned);
+    paint();
+  }
+};
+window.stats.update({ clock: '', games: [], system: [], opacity: 1, pinned: false });
+</script>
+</body>
+</html>

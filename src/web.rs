@@ -1,9 +1,11 @@
-//! The HTML info box: the data pushed to the page and the WebView hosting it.
+//! The HTML panels: the data pushed to each page and the WebViews hosting them.
 
 use std::path::Path;
 
 use gtk4::{gdk, glib, prelude::*};
 use webkit6::prelude::*;
+
+use crate::{game, history};
 
 /// One refresh of the info box, serialized to the panel page as JSON.
 #[derive(serde::Serialize)]
@@ -12,6 +14,9 @@ pub struct PanelData {
     pub session: Option<String>,
     pub totals: Option<String>,
     pub icon: Option<String>,
+    /// HUD opacity from config (`[hud] opacity`); the page scales its box
+    /// background alpha by this, 1.0 = the default look.
+    pub opacity: f64,
     pub pinned: bool,
 }
 
@@ -32,6 +37,8 @@ pub struct GearData {
     pub panel: String,
     /// (label, value) rows from Rig Hub's status file.
     pub rows: Vec<(String, String)>,
+    /// HUD opacity from config; the page scales its box background alpha.
+    pub opacity: f64,
     pub pinned: bool,
 }
 
@@ -86,6 +93,87 @@ pub fn gear_view_height(running: bool, rows: usize) -> i32 {
     const OFF: i32 = 16;
     const MAX: i32 = 480;
     let body = if running { rows as i32 * ROW } else { OFF };
+    (PAD_HEAD_MARGIN + body).min(MAX)
+}
+
+/// One game row of the stats panel, already formatted for display.
+#[derive(serde::Serialize)]
+pub struct StatsGame {
+    pub name: String,
+    pub today: String,
+    pub week: String,
+    pub total: String,
+    /// The currently running game, highlighted in the page.
+    pub current: bool,
+}
+
+/// One refresh of the stats panel, serialized to the stats page as JSON.
+#[derive(serde::Serialize)]
+pub struct StatsData {
+    /// Local wall clock ("15:04:05") shown in the header.
+    pub clock: String,
+    pub games: Vec<StatsGame>,
+    /// (label, value) system rows (uptime, load, memory, temps).
+    pub system: Vec<(String, String)>,
+    /// HUD opacity from config; the page scales its box background alpha.
+    pub opacity: f64,
+    pub pinned: bool,
+}
+
+/// JS snippet that pushes `data` into `window.stats.update` on the stats page.
+pub fn stats_update_script(data: &StatsData) -> String {
+    format!(
+        "window.stats && window.stats.update({});",
+        serde_json::to_string(data).expect("StatsData serializes")
+    )
+}
+
+/// Maps per-game totals to page rows, marking the currently running game.
+pub fn stats_games(
+    totals: &[history::GameTotal],
+    current: Option<(&str, Option<u32>)>,
+) -> Vec<StatsGame> {
+    totals
+        .iter()
+        .map(|t| StatsGame {
+            name: t.name.clone(),
+            today: game::format_elapsed(t.today.max(0) as u64),
+            week: game::format_elapsed(t.week.max(0) as u64),
+            total: game::format_elapsed(t.total.max(0) as u64),
+            current: current
+                .is_some_and(|(name, app)| history::same_identity(&t.name, t.app_id, name, app)),
+        })
+        .collect()
+}
+
+/// The stats panel (data/stats.html): play totals plus system info.
+/// Starts at the empty height; `refresh_stats` resizes it to the content.
+pub fn new_stats_view() -> webkit6::WebView {
+    new_view(
+        include_str!("../data/stats.html"),
+        340,
+        stats_view_height(0, 0, true),
+    )
+}
+
+/// Height of the stats view for a payload, matching data/stats.html's CSS:
+/// 20 px padding + 18 px header + 4 px list margin, then 20 px per section
+/// label, 36 px per game row (4 px margin + 18 px name line + 14 px sub line)
+/// or 20 px for the "No play history yet" line, and 18 px per system row.
+/// Capped so a long game list cannot cover the screen; stats.html scrolls
+/// whatever does not fit under the cap.
+pub fn stats_view_height(games: usize, system: usize, empty: bool) -> i32 {
+    const PAD_HEAD_MARGIN: i32 = 20 + 18 + 4;
+    const SECTION: i32 = 20;
+    const GAME: i32 = 36;
+    const EMPTY: i32 = 20;
+    const SYS: i32 = 18;
+    const MAX: i32 = 480;
+    let mut body = SECTION;
+    body += if empty { EMPTY } else { games as i32 * GAME };
+    if system > 0 {
+        body += SECTION + system as i32 * SYS;
+    }
     (PAD_HEAD_MARGIN + body).min(MAX)
 }
 
@@ -146,6 +234,7 @@ mod tests {
             session: Some("Session 1h 2m".to_string()),
             totals: None,
             icon: None,
+            opacity: 0.5,
             pinned: true,
         };
         let script = update_script(&data);
@@ -157,6 +246,7 @@ mod tests {
         assert_eq!(back["title"], "Game </script> \"quoted\" \\ back");
         assert_eq!(back["session"], "Session 1h 2m");
         assert!(back["totals"].is_null());
+        assert_eq!(back["opacity"], 0.5);
         assert_eq!(back["pinned"], true);
     }
 
@@ -182,6 +272,8 @@ mod tests {
         assert!(!html.contains("http://"));
         assert!(!html.contains("https://"));
         assert!(!html.contains("innerHTML"));
+        // The box background alpha scales with the pushed opacity.
+        assert!(html.contains("data.opacity"));
     }
 
     #[test]
@@ -219,6 +311,7 @@ mod tests {
             session: None,
             totals: None,
             icon: None,
+            opacity: 1.0,
             pinned: false,
         };
         let script = update_script(&data);
@@ -247,6 +340,7 @@ mod tests {
                 ),
                 ("Liquid".to_string(), "42.5 °C".to_string()),
             ],
+            opacity: 1.0,
             pinned: true,
         };
         let script = gear_update_script(&data);
@@ -269,6 +363,7 @@ mod tests {
             running: false,
             panel: String::new(),
             rows: Vec::new(),
+            opacity: 1.0,
             pinned: false,
         };
         let script = gear_update_script(&data);
@@ -300,6 +395,8 @@ mod tests {
         assert!(!html.contains("http://"));
         assert!(!html.contains("https://"));
         assert!(!html.contains("innerHTML"));
+        // The box background alpha scales with the pushed opacity.
+        assert!(html.contains("data.opacity"));
     }
 
     #[test]
@@ -311,5 +408,100 @@ mod tests {
         // The 300 px box centers in the view's full width, under the 440 px
         // info box the gear view sits in.
         assert!(html.contains("margin: 0 auto"));
+    }
+
+    #[test]
+    fn stats_update_script_pushes_games_and_escapes() {
+        let data = StatsData {
+            clock: "15:04:05".to_string(),
+            games: vec![StatsGame {
+                name: "Game </script> \"q\"".to_string(),
+                today: "30m".to_string(),
+                week: "5h 2m".to_string(),
+                total: "61h 9m".to_string(),
+                current: true,
+            }],
+            system: vec![("CPU temp".to_string(), "61 °C".to_string())],
+            opacity: 0.8,
+            pinned: false,
+        };
+        let script = stats_update_script(&data);
+        let json = script
+            .strip_prefix("window.stats && window.stats.update(")
+            .and_then(|s| s.strip_suffix(");"))
+            .expect("script wrapper");
+        let back: serde_json::Value = serde_json::from_str(json).expect("valid JSON");
+        assert_eq!(back["clock"], "15:04:05");
+        assert_eq!(back["games"][0]["name"], "Game </script> \"q\"");
+        assert_eq!(back["games"][0]["total"], "61h 9m");
+        assert_eq!(back["games"][0]["current"], true);
+        assert_eq!(back["system"][0], serde_json::json!(["CPU temp", "61 °C"]));
+        assert_eq!(back["opacity"], 0.8);
+        assert_eq!(back["pinned"], false);
+    }
+
+    #[test]
+    fn stats_games_marks_only_the_running_game() {
+        let totals = vec![
+            history::GameTotal {
+                name: "Deadlock".to_string(),
+                app_id: Some(1422450),
+                today: 1800,
+                week: 7200,
+                total: 219600,
+            },
+            history::GameTotal {
+                name: "Other".to_string(),
+                app_id: None,
+                today: 60,
+                week: 60,
+                total: 60,
+            },
+        ];
+        let games = stats_games(&totals, Some(("Deadlock", Some(1422450))));
+        assert_eq!(games.len(), 2);
+        assert!(games[0].current, "app id match marks current");
+        assert!(!games[1].current);
+        assert_eq!(games[0].today, "30m");
+        assert_eq!(games[0].week, "2h 0m");
+        assert_eq!(games[0].total, "61h 0m");
+        // A name-only game matches by name when both have no app id.
+        let games = stats_games(&totals, Some(("Other", None)));
+        assert!(!games[0].current);
+        assert!(games[1].current);
+        // No game running: nothing marked.
+        let games = stats_games(&totals, None);
+        assert!(games.iter().all(|g| !g.current));
+        // An app id never matches a name-only game.
+        let games = stats_games(&totals, Some(("Other", Some(999))));
+        assert!(games.iter().all(|g| !g.current));
+    }
+
+    #[test]
+    fn stats_view_height_matches_css() {
+        // empty history, no system rows: pad+head+margin + section + empty line
+        assert_eq!(stats_view_height(0, 0, true), 42 + 20 + 20);
+        // 2 games + 5 system rows: 42 + 20 + 2*36 + 20 + 5*18 = 244
+        assert_eq!(stats_view_height(2, 5, false), 244);
+        // 1 game, no system rows: 42 + 20 + 36
+        assert_eq!(stats_view_height(1, 0, false), 98);
+        // capped, not unbounded
+        assert_eq!(stats_view_height(1000, 1000, false), 480);
+    }
+
+    #[test]
+    fn stats_html_is_self_contained() {
+        let html = include_str!("../data/stats.html");
+        assert!(html.contains(
+            "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'\">"
+        ));
+        assert!(html.contains("No play history yet"));
+        assert!(!html.contains("http://"));
+        assert!(!html.contains("https://"));
+        assert!(!html.contains("innerHTML"));
+        // The box background alpha scales with the pushed opacity, and rows
+        // past the 480 px view cap scroll inside #list.
+        assert!(html.contains("data.opacity"));
+        assert!(html.contains("overflow-y: auto"));
     }
 }

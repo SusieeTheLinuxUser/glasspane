@@ -36,6 +36,12 @@ body.pinned #box { background: rgba(20, 20, 28, 0.6); }
 <script>
 window.glasspane = {
   update: function (data) {
+    var op = (typeof data.opacity === 'number' && isFinite(data.opacity)) ? data.opacity : 1;
+    var box = document.getElementById('box');
+    function paint() {
+      var base = document.body.classList.contains('pinned') ? 0.6 : 0.88;
+      box.style.background = 'rgba(20, 20, 28, ' + (base * op) + ')';
+    }
     var title = document.getElementById('title');
     var session = document.getElementById('session');
     var totals = document.getElementById('totals');
@@ -53,9 +59,10 @@ window.glasspane = {
       icon.hidden = true;
     }
     document.body.classList.toggle('pinned', !!data.pinned);
+    paint();
   }
 };
-window.glasspane.update({ title: 'No game detected', session: null, totals: null, icon: null, pinned: false });
+window.glasspane.update({ title: 'No game detected', session: null, totals: null, icon: null, opacity: 1, pinned: false });
 </script>
 </body>
 </html>

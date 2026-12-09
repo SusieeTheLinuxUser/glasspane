@@ -6,6 +6,7 @@ mod config;
 mod game;
 mod gear;
 mod history;
+mod sysinfo;
 mod web;
 
 use std::cell::{Cell, RefCell};
@@ -22,26 +23,121 @@ const SHORTCUT_ID: &str = "toggle";
 const DEFAULT_TRIGGER: &str = "SHIFT+F2";
 const PIN_SHORTCUT_ID: &str = "pin";
 const PIN_TRIGGER: &str = "SHIFT+F3";
+const STATS_SHORTCUT_ID: &str = "stats";
+const STATS_TRIGGER: &str = "SHIFT+F4";
 
-const CSS: &str = "
-window { background: transparent; }
-window.interactive { background: rgba(0, 0, 0, 0.35); }
-.panel {
-  background: rgba(20, 20, 28, 0.88);
+/// The native panel CSS with the HUD opacity from config folded into the
+/// background alphas (the HTML pages scale their box alpha the same way).
+fn css_for(opacity: f64) -> String {
+    format!(
+        "
+window {{ background: transparent; }}
+window.interactive {{ background: rgba(0, 0, 0, {}); }}
+.panel {{
+  background: rgba(20, 20, 28, {});
   color: #f2f2f7;
   border-radius: 12px;
   padding: 14px 22px;
   font-size: 16px;
+}}
+.pinned .panel {{ background: rgba(20, 20, 28, {}); }}
+.panel .title {{ font-weight: bold; font-size: 20px; }}
+.panel .dim {{ opacity: 0.75; font-size: 15px; }}
+",
+        0.35 * opacity,
+        0.88 * opacity,
+        0.6 * opacity,
+    )
 }
-.pinned .panel { background: rgba(20, 20, 28, 0.6); }
-.panel .title { font-weight: bold; font-size: 20px; }
-.panel .dim { opacity: 0.75; font-size: 15px; }
-";
+
+/// Places the panel box inside the full-size window per the configured
+/// `[hud] position` (the window keeps all four edges anchored).
+fn apply_position(panel: &gtk::Box, position: config::HudPosition) {
+    use config::HudPosition::*;
+    const MARGIN: i32 = 48;
+    let (halign, valign, top, bottom, start, end) = match position {
+        TopCenter => (gtk::Align::Center, gtk::Align::Start, MARGIN, 0, 0, 0),
+        TopLeft => (gtk::Align::Start, gtk::Align::Start, MARGIN, 0, MARGIN, 0),
+        TopRight => (gtk::Align::End, gtk::Align::Start, MARGIN, 0, 0, MARGIN),
+        BottomCenter => (gtk::Align::Center, gtk::Align::End, 0, MARGIN, 0, 0),
+        BottomLeft => (gtk::Align::Start, gtk::Align::End, 0, MARGIN, MARGIN, 0),
+        BottomRight => (gtk::Align::End, gtk::Align::End, 0, MARGIN, 0, MARGIN),
+    };
+    panel.set_halign(halign);
+    panel.set_valign(valign);
+    panel.set_margin_top(top);
+    panel.set_margin_bottom(bottom);
+    panel.set_margin_start(start);
+    panel.set_margin_end(end);
+}
 
 fn main() -> glib::ExitCode {
+    // `glasspane --status`: report detection, play totals and gear state and
+    // exit before GTK starts, so scripts and panels can use it headless.
+    if std::env::args().nth(1).as_deref() == Some("--status") {
+        let now = unix_now();
+        let text = status_text(
+            game::detect(),
+            &history::History::open_default(),
+            now,
+            &local_date_time(now),
+            gear::read_default().is_some(),
+        );
+        print!("{text}");
+        return glib::ExitCode::SUCCESS;
+    }
     let app = gtk::Application::builder().application_id(APP_ID).build();
     app.connect_activate(build);
     app.run()
+}
+
+/// The `--status` output: one `key: value` per line. Reads only — the history
+/// is loaded, never saved, so --status never mutates sessions.jsonl.
+fn status_text(
+    detected: Option<game::Game>,
+    history: &history::History,
+    now: i64,
+    now_local: &glib::DateTime,
+    rig_hub: bool,
+) -> String {
+    let mut out = String::new();
+    match detected {
+        None => out.push_str("game: none\n"),
+        Some(g) => {
+            out.push_str("game: ");
+            out.push_str(&g.name);
+            if let Some(app) = g.app_id {
+                out.push_str(&format!(" (app {app})"));
+            }
+            out.push('\n');
+            let today =
+                history.total_between(&g.name, g.app_id, history::today_start(now_local), now);
+            let week =
+                history.total_between(&g.name, g.app_id, history::week_start(now_local), now);
+            let total = history.total_between(&g.name, g.app_id, i64::MIN, now);
+            out.push_str(&format!(
+                "session: {}\n",
+                game::format_elapsed(g.elapsed_secs)
+            ));
+            out.push_str(&format!(
+                "today: {}\n",
+                game::format_elapsed(today.max(0) as u64)
+            ));
+            out.push_str(&format!(
+                "this week: {}\n",
+                game::format_elapsed(week.max(0) as u64)
+            ));
+            out.push_str(&format!(
+                "total: {}\n",
+                game::format_elapsed(total.max(0) as u64)
+            ));
+        }
+    }
+    out.push_str(&format!(
+        "rig-hub: {}\n",
+        if rig_hub { "running" } else { "not running" }
+    ));
+    out
 }
 
 struct Overlay {
@@ -73,21 +169,37 @@ struct Overlay {
     gear_last: RefCell<Option<String>>,
     /// Current gear view height, so the view is only resized when rows change.
     gear_height: Cell<i32>,
+    /// Stats panel (per-game totals + system info) webview; hidden until its
+    /// page finished loading.
+    stats_view: webkit6::WebView,
+    /// The stats page finished loading and is usable.
+    stats_ready: Cell<bool>,
+    /// The stats page failed for good; the panel is hidden for the rest of the run.
+    stats_failed: Cell<bool>,
+    /// Last stats payload pushed to the page, to skip no-change pushes.
+    stats_last: RefCell<Option<String>>,
+    /// Current stats view height, so the view is only resized when rows change.
+    stats_height: Cell<i32>,
     /// Interactive: panel shown, dimmed, whole surface takes clicks and keys.
     interactive: Cell<bool>,
     /// Pinned: panel shown but still click-through (never takes clicks or keys).
     pinned: Cell<bool>,
+    /// Stats panel shown (own toggle, not persisted, never takes input).
+    stats: Cell<bool>,
+    /// HUD opacity from `[hud] opacity` (constant for the run).
+    opacity: f64,
     /// Play history, updated on every detection and saved every 30 s.
     history: RefCell<history::History>,
 }
 
 impl Overlay {
-    /// Derives everything from the two flags: panel visible = interactive || pinned,
-    /// dimming + keyboard grab + full input region = interactive only.
+    /// Derives everything from the flags: panel visible = interactive || pinned
+    /// || stats, dimming + keyboard grab + full input region = interactive only.
     fn apply(&self) {
         let interactive = self.interactive.get();
         let pinned = self.pinned.get();
-        if interactive || pinned {
+        let stats = self.stats.get();
+        if interactive || pinned || stats {
             self.refresh();
         }
         if interactive {
@@ -100,7 +212,12 @@ impl Overlay {
         } else {
             self.window.remove_css_class("pinned");
         }
-        self.panel.set_visible(interactive || pinned);
+        self.panel.set_visible(interactive || pinned || stats);
+        // The stats view follows its own toggle even while the parent panel
+        // stays visible through pinned/interactive; it only shows once its
+        // page loaded and did not fail for good.
+        self.stats_view
+            .set_visible(stats && self.stats_ready.get() && !self.stats_failed.get());
         self.window.set_keyboard_mode(if interactive {
             KeyboardMode::Exclusive
         } else {
@@ -110,7 +227,8 @@ impl Overlay {
     }
 
     fn refresh(&self) {
-        let data = match detect_and_record(&self.history) {
+        let detected = detect_and_record(&self.history);
+        let data = match &detected {
             None => {
                 self.icon_app.set(None);
                 self.icon_uri.replace(None);
@@ -125,6 +243,7 @@ impl Overlay {
                     session: None,
                     totals: None,
                     icon: None,
+                    opacity: self.opacity,
                     pinned: self.pinned_hud(),
                 }
             }
@@ -168,6 +287,7 @@ impl Overlay {
                     session: Some(session_text),
                     totals: Some(totals_text),
                     icon: self.icon_uri.borrow().clone(),
+                    opacity: self.opacity,
                     pinned: self.pinned_hud(),
                 }
             }
@@ -183,6 +303,51 @@ impl Overlay {
             );
         }
         self.refresh_gear();
+        self.refresh_stats(detected.as_ref());
+    }
+
+    /// Pushes per-game play totals and system info to the stats page. The
+    /// totals come from the history file, the system rows from /sys and /proc
+    /// (read-only, size-capped), the clock from the local timezone.
+    fn refresh_stats(&self, detected: Option<&game::Game>) {
+        if !self.stats_ready.get() || self.stats_failed.get() {
+            return;
+        }
+        let now = unix_now();
+        let now_local = local_date_time(now);
+        let totals = self.history.borrow().per_game_totals(&now_local, now);
+        let games = web::stats_games(&totals, detected.map(|g| (g.name.as_str(), g.app_id)));
+        let system = sysinfo::collect();
+        let data = web::StatsData {
+            clock: now_local
+                .format("%H:%M:%S")
+                .map(|s| s.to_string())
+                .unwrap_or_default(),
+            games,
+            system,
+            opacity: self.opacity,
+            pinned: self.pinned_hud(),
+        };
+        // The view is fixed-width and grows/shrinks with the content, so added
+        // rows are never clipped; past the 480 px cap the stats page scrolls.
+        let height =
+            web::stats_view_height(data.games.len(), data.system.len(), data.games.is_empty());
+        if self.stats_height.get() != height {
+            self.stats_height.set(height);
+            self.stats_view.set_size_request(340, height);
+        }
+        let script = web::stats_update_script(&data);
+        if self.stats_last.borrow().as_deref() == Some(script.as_str()) {
+            return;
+        }
+        self.stats_last.replace(Some(script.clone()));
+        self.stats_view.evaluate_javascript(
+            &script,
+            None,
+            None,
+            None::<&gtk::gio::Cancellable>,
+            |_| {},
+        );
     }
 
     /// Pushes Rig Hub's status to the gear page. One small local file read per
@@ -197,6 +362,7 @@ impl Overlay {
             running: status.is_some(),
             panel: status.as_ref().map_or(String::new(), |s| s.panel.clone()),
             rows: status.map_or_else(Vec::new, |s| s.rows),
+            opacity: self.opacity,
             pinned: self.pinned_hud(),
         };
         // The view is fixed-width and grows/shrinks with the rows, so added
@@ -301,8 +467,9 @@ fn build(app: &gtk::Application) {
         return;
     }
 
+    let opacity = config::load_opacity();
     let css = gtk::CssProvider::new();
-    css.load_from_string(CSS);
+    css.load_from_string(&css_for(opacity));
     gtk::style_context_add_provider_for_display(
         &gdk::Display::default().expect("no display"),
         &css,
@@ -348,9 +515,7 @@ fn build(app: &gtk::Application) {
     // Outer box only positions and shows/hides; the "panel" look is either the
     // native fallback box or the HTML page (webview) beside it.
     let panel = gtk::Box::new(gtk::Orientation::Vertical, 0);
-    panel.set_halign(gtk::Align::Center);
-    panel.set_valign(gtk::Align::Start);
-    panel.set_margin_top(48);
+    apply_position(&panel, config::load_position());
 
     let native = gtk::Box::new(gtk::Orientation::Vertical, 0);
     native.add_css_class("panel");
@@ -363,9 +528,14 @@ fn build(app: &gtk::Application) {
     gear_view.set_visible(false);
     gear_view.set_margin_top(10);
 
+    let stats_view = web::new_stats_view();
+    stats_view.set_visible(false);
+    stats_view.set_margin_top(10);
+
     panel.append(&native);
     panel.append(&web_view);
     panel.append(&gear_view);
+    panel.append(&stats_view);
     panel.set_visible(false);
     window.set_child(Some(&panel));
 
@@ -387,9 +557,17 @@ fn build(app: &gtk::Application) {
         gear_failed: Cell::new(false),
         gear_last: RefCell::new(None),
         gear_height: Cell::new(web::gear_view_height(false, 0)),
+        stats_view,
+        stats_ready: Cell::new(false),
+        stats_failed: Cell::new(false),
+        stats_last: RefCell::new(None),
+        stats_height: Cell::new(web::stats_view_height(0, 0, true)),
         interactive: Cell::new(false),
         // A pinned HUD comes back after a restart.
         pinned: Cell::new(config::load_pinned()),
+        // The stats panel is an in-memory toggle, not persisted.
+        stats: Cell::new(false),
+        opacity,
         history: RefCell::new(history::History::open_default()),
     });
     overlay.apply();
@@ -452,6 +630,37 @@ fn build(app: &gtk::Application) {
             o.gear_view.set_visible(false);
         });
 
+    // The stats panel has no native fallback either: if its page fails, hide
+    // it for the rest of the run and keep the info and gear panels.
+    let o = overlay.clone();
+    overlay.stats_view.connect_load_changed(move |_, event| {
+        if event == webkit6::LoadEvent::Finished && !o.stats_ready.get() && !o.stats_failed.get() {
+            o.stats_ready.set(true);
+            // apply() shows the view only when the stats toggle is on and
+            // pushes the current stats once the page can receive them.
+            o.apply();
+        }
+    });
+    let o = overlay.clone();
+    overlay
+        .stats_view
+        .connect_load_failed(move |_, _, uri, err| {
+            eprintln!("glasspane: stats panel failed, hiding it: {uri}: {err}");
+            o.stats_failed.set(true);
+            o.stats_view.set_visible(false);
+            true
+        });
+    let o = overlay.clone();
+    overlay
+        .stats_view
+        .connect_web_process_terminated(move |_, reason| {
+            eprintln!(
+                "glasspane: stats panel failed, hiding it: web process terminated ({reason:?})"
+            );
+            o.stats_failed.set(true);
+            o.stats_view.set_visible(false);
+        });
+
     // Persist the play history on shutdown, recording the running game first so
     // the time since the last 30 s poll is not lost.
     let o = overlay.clone();
@@ -506,7 +715,7 @@ fn build(app: &gtk::Application) {
 
     let o = overlay.clone();
     glib::timeout_add_seconds_local(2, move || {
-        if o.interactive.get() || o.pinned.get() {
+        if o.interactive.get() || o.pinned.get() || o.stats.get() {
             o.refresh();
         }
         glib::ControlFlow::Continue
@@ -533,6 +742,10 @@ fn build(app: &gtk::Application) {
                 config::save_pinned(o.pinned.get());
                 o.apply();
             }
+            STATS_SHORTCUT_ID => {
+                o.stats.set(!o.stats.get());
+                o.apply();
+            }
             _ => {}
         };
         match listen_for_shortcut(dispatch).await {
@@ -555,6 +768,8 @@ async fn listen_for_shortcut(on_shortcut: impl Fn(&str)) -> ashpd::Result<&'stat
             .preferred_trigger(DEFAULT_TRIGGER),
         NewShortcut::new(PIN_SHORTCUT_ID, "Pin or unpin the Glasspane HUD")
             .preferred_trigger(PIN_TRIGGER),
+        NewShortcut::new(STATS_SHORTCUT_ID, "Show or hide the stats panel")
+            .preferred_trigger(STATS_TRIGGER),
     ];
     // Subscribe before binding so a signal sent right after the bind is not missed.
     let activated = portal.receive_activated().await?;
@@ -563,7 +778,7 @@ async fn listen_for_shortcut(on_shortcut: impl Fn(&str)) -> ashpd::Result<&'stat
         .bind_shortcuts(&session, &shortcuts, None, Default::default())
         .await?
         .response()?;
-    for id in [SHORTCUT_ID, PIN_SHORTCUT_ID] {
+    for id in [SHORTCUT_ID, PIN_SHORTCUT_ID, STATS_SHORTCUT_ID] {
         if !bound.shortcuts().iter().any(|s| s.id() == id) {
             eprintln!(
                 "glasspane: the portal did not bind shortcut \"{id}\"; set it in System Settings -> Shortcuts"
@@ -586,5 +801,87 @@ async fn listen_for_shortcut(on_shortcut: impl Fn(&str)) -> ashpd::Result<&'stat
                 return Ok("session signal stream ended");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_dir(name: &str) -> std::path::PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("glasspane-test-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn css_for_keeps_the_default_look_at_full_opacity() {
+        let css = css_for(1.0);
+        assert!(css.contains("rgba(20, 20, 28, 0.88)"));
+        assert!(css.contains("rgba(20, 20, 28, 0.6)"));
+        assert!(css.contains("rgba(0, 0, 0, 0.35)"));
+    }
+
+    #[test]
+    fn css_for_scales_background_alphas_with_opacity() {
+        let css = css_for(0.5);
+        assert!(css.contains("rgba(20, 20, 28, 0.44)"));
+        assert!(css.contains("rgba(20, 20, 28, 0.3)"));
+        assert!(css.contains("rgba(0, 0, 0, 0.175)"));
+        // The text color is untouched: only backgrounds fade.
+        assert!(css.contains("color: #f2f2f7"));
+    }
+
+    #[test]
+    fn status_text_with_a_running_game() {
+        let dir = temp_dir("status-game");
+        let mut h = history::History::open(dir.join("sessions.jsonl"));
+        let tz = glib::TimeZone::utc();
+        // Wednesday 2026-12-02 15:30 UTC; a session this morning 00:01:40-00:06:40.
+        let now_local = glib::DateTime::new(&tz, 2026, 12, 2, 15, 30, 0.0).unwrap();
+        let now = now_local.to_unix();
+        let today = history::today_start(&now_local);
+        h.observe(today + 400, Some(("Deadlock", Some(1422450), today + 100)));
+        let g = game::Game {
+            name: "Deadlock".to_string(),
+            app_id: Some(1422450),
+            elapsed_secs: 7980,
+        };
+        let text = status_text(Some(g), &h, now, &now_local, true);
+        assert_eq!(
+            text,
+            "game: Deadlock (app 1422450)\nsession: 2h 13m\ntoday: 5m\nthis week: 5m\ntotal: 5m\nrig-hub: running\n"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn status_text_without_a_game() {
+        let dir = temp_dir("status-none");
+        let h = history::History::open(dir.join("sessions.jsonl"));
+        let tz = glib::TimeZone::utc();
+        let now_local = glib::DateTime::new(&tz, 2026, 12, 2, 15, 30, 0.0).unwrap();
+        let text = status_text(None, &h, now_local.to_unix(), &now_local, false);
+        assert_eq!(text, "game: none\nrig-hub: not running\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn status_text_game_without_app_id_has_no_app_suffix() {
+        let dir = temp_dir("status-noapp");
+        let h = history::History::open(dir.join("sessions.jsonl"));
+        let tz = glib::TimeZone::utc();
+        let now_local = glib::DateTime::new(&tz, 2026, 12, 2, 15, 30, 0.0).unwrap();
+        let g = game::Game {
+            name: "Some Wine Game".to_string(),
+            app_id: None,
+            elapsed_secs: 60,
+        };
+        let text = status_text(Some(g), &h, now_local.to_unix(), &now_local, false);
+        assert!(text.starts_with("game: Some Wine Game\n"));
+        assert!(!text.contains("(app"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

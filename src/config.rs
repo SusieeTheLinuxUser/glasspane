@@ -6,8 +6,39 @@ use gtk4::glib;
 
 const GROUP: &str = "hud";
 const KEY_PINNED: &str = "pinned";
+const KEY_POSITION: &str = "position";
+const KEY_OPACITY: &str = "opacity";
 const GROUP_DISPLAY: &str = "display";
 const KEY_MONITOR: &str = "monitor";
+
+/// Where the HUD sits on the output, from `[hud] position` in config.ini
+/// (set by hand; the app never writes it).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HudPosition {
+    TopCenter,
+    TopLeft,
+    TopRight,
+    BottomCenter,
+    BottomLeft,
+    BottomRight,
+}
+
+impl HudPosition {
+    /// Parses a config value, case-insensitive, `-`/`_`/space as separators
+    /// ("top-center", "Top_Center", "top center" all work).
+    pub fn parse(value: &str) -> Option<HudPosition> {
+        let normalized = value.trim().to_lowercase().replace(['_', ' '], "-");
+        match normalized.as_str() {
+            "top-center" => Some(HudPosition::TopCenter),
+            "top-left" => Some(HudPosition::TopLeft),
+            "top-right" => Some(HudPosition::TopRight),
+            "bottom-center" => Some(HudPosition::BottomCenter),
+            "bottom-left" => Some(HudPosition::BottomLeft),
+            "bottom-right" => Some(HudPosition::BottomRight),
+            _ => None,
+        }
+    }
+}
 
 /// The config file path, honoring XDG_CONFIG_HOME.
 fn config_path() -> PathBuf {
@@ -51,6 +82,35 @@ fn load_monitor_from(path: &Path) -> Option<String> {
     let value = load(path)?.string(GROUP_DISPLAY, KEY_MONITOR).ok()?;
     let trimmed = value.trim();
     (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
+/// The HUD position from `[hud] position`; `TopCenter` when missing or invalid.
+pub fn load_position() -> HudPosition {
+    load_position_from(&config_path())
+}
+
+/// `TopCenter` if the file is missing, unreadable, or the key is not a known
+/// position.
+pub fn load_position_from(path: &Path) -> HudPosition {
+    load(path)
+        .and_then(|file| file.string(GROUP, KEY_POSITION).ok())
+        .and_then(|value| HudPosition::parse(&value))
+        .unwrap_or(HudPosition::TopCenter)
+}
+
+/// The HUD opacity from `[hud] opacity` in 0.0-1.0; out-of-range values are
+/// clamped, unparsable or missing ones fall back to fully opaque (1.0).
+pub fn load_opacity() -> f64 {
+    load_opacity_from(&config_path())
+}
+
+pub fn load_opacity_from(path: &Path) -> f64 {
+    load(path)
+        .and_then(|file| file.string(GROUP, KEY_OPACITY).ok())
+        .and_then(|value| value.trim().parse::<f64>().ok())
+        .filter(|v| v.is_finite())
+        .map(|v| v.clamp(0.0, 1.0))
+        .unwrap_or(1.0)
 }
 
 /// Writes `pinned` to `path`, creating the parent dir; existing keys are kept.
@@ -251,6 +311,104 @@ mod tests {
         assert!(!path.parent().unwrap().exists());
         save_pinned_to(&path, true).unwrap();
         assert!(path.is_file());
+        assert!(load_pinned_from(&path));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn position_parse_accepts_all_six_case_insensitive() {
+        use HudPosition::*;
+        assert_eq!(HudPosition::parse("top-center"), Some(TopCenter));
+        assert_eq!(HudPosition::parse("Top-Left"), Some(TopLeft));
+        assert_eq!(HudPosition::parse("TOP_RIGHT"), Some(TopRight));
+        assert_eq!(HudPosition::parse(" bottom center "), Some(BottomCenter));
+        assert_eq!(HudPosition::parse("bottom_left"), Some(BottomLeft));
+        assert_eq!(HudPosition::parse("Bottom Right"), Some(BottomRight));
+        assert_eq!(HudPosition::parse("middle"), None);
+        assert_eq!(HudPosition::parse(""), None);
+        assert_eq!(HudPosition::parse("top-center-left"), None);
+    }
+
+    #[test]
+    fn load_position_defaults_to_top_center() {
+        let dir = temp_dir("position-missing");
+        assert_eq!(
+            load_position_from(&dir.join("config.ini")),
+            HudPosition::TopCenter
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_position_reads_and_falls_back_on_invalid() {
+        let dir = temp_dir("position-value");
+        let path = dir.join("config.ini");
+        std::fs::write(&path, "[hud]\nposition = bottom-right\n").unwrap();
+        assert_eq!(
+            load_position_from(&path),
+            HudPosition::BottomRight,
+            "known position"
+        );
+        std::fs::write(&path, "[hud]\nposition = diagonal\n").unwrap();
+        assert_eq!(
+            load_position_from(&path),
+            HudPosition::TopCenter,
+            "invalid value falls back"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_opacity_defaults_to_one() {
+        let dir = temp_dir("opacity-missing");
+        assert_eq!(load_opacity_from(&dir.join("config.ini")), 1.0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_opacity_reads_trims_and_clamps() {
+        let dir = temp_dir("opacity-value");
+        let path = dir.join("config.ini");
+        for (raw, want) in [
+            ("0.5", 0.5),
+            ("  0.75  ", 0.75),
+            ("1.5", 1.0),
+            ("-0.2", 0.0),
+            ("0", 0.0),
+            ("abc", 1.0),
+            ("NaN", 1.0),
+            ("inf", 1.0),
+        ] {
+            std::fs::write(&path, format!("[hud]\nopacity = {raw}\n")).unwrap();
+            assert_eq!(load_opacity_from(&path), want, "opacity = {raw}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn position_and_opacity_coexist_with_pinned_and_monitor() {
+        let dir = temp_dir("position-coexist");
+        let path = dir.join("config.ini");
+        std::fs::write(
+            &path,
+            "[hud]\npinned = true\nposition = top-left\nopacity = 0.8\n[display]\nmonitor = DP-1\n",
+        )
+        .unwrap();
+        assert!(load_pinned_from(&path));
+        assert_eq!(load_position_from(&path), HudPosition::TopLeft);
+        assert_eq!(load_opacity_from(&path), 0.8);
+        assert_eq!(load_monitor_from(&path).as_deref(), Some("DP-1"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_pinned_keeps_position_and_opacity_keys() {
+        let dir = temp_dir("position-save-keeps");
+        let path = dir.join("config.ini");
+        std::fs::write(&path, "[hud]\nposition = bottom-left\nopacity = 0.65\n").unwrap();
+        save_pinned_to(&path, true).unwrap();
+        assert_eq!(load_position_from(&path), HudPosition::BottomLeft);
+        assert_eq!(load_opacity_from(&path), 0.65);
         assert!(load_pinned_from(&path));
         let _ = std::fs::remove_dir_all(&dir);
     }

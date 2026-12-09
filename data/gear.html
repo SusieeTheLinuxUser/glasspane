@@ -39,6 +39,12 @@ body.pinned #box { background: rgba(20, 20, 28, 0.6); }
 <script>
 window.gear = {
   update: function (data) {
+    var op = (typeof data.opacity === 'number' && isFinite(data.opacity)) ? data.opacity : 1;
+    var box = document.getElementById('box');
+    function paint() {
+      var base = document.body.classList.contains('pinned') ? 0.6 : 0.88;
+      box.style.background = 'rgba(20, 20, 28, ' + (base * op) + ')';
+    }
     var rows = document.getElementById('rows');
     var off = document.getElementById('off');
     var panel = document.getElementById('panel');
@@ -61,9 +67,10 @@ window.gear = {
     off.hidden = !!data.running;
     panel.textContent = data.running ? String(data.panel || '') : '';
     document.body.classList.toggle('pinned', !!data.pinned);
+    paint();
   }
 };
-window.gear.update({ running: false, panel: '', rows: [], pinned: false });
+window.gear.update({ running: false, panel: '', rows: [], opacity: 1, pinned: false });
 </script>
 </body>
 </html>
