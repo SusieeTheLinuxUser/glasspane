@@ -310,7 +310,9 @@ impl Overlay {
     /// totals come from the history file, the system rows from /sys and /proc
     /// (read-only, size-capped), the clock from the local timezone.
     fn refresh_stats(&self, detected: Option<&game::Game>) {
-        if !self.stats_ready.get() || self.stats_failed.get() {
+        // No 2-second work while the panel is hidden (a pinned HUD alone
+        // must not scan the history and read every hwmon sensor).
+        if !self.stats.get() || !self.stats_ready.get() || self.stats_failed.get() {
             return;
         }
         let now = unix_now();
@@ -749,10 +751,16 @@ fn build(app: &gtk::Application) {
             _ => {}
         };
         match listen_for_shortcut(dispatch).await {
-            Err(e) => eprintln!("glasspane: global shortcut portal failed: {e}"),
-            Ok(reason) => eprintln!("glasspane: global shortcut portal {reason}"),
+            // e.g. the user cancelled the KDE shortcut dialog: keep running,
+            // the pinned HUD still works and shortcuts can be approved later.
+            Err(e) => eprintln!(
+                "glasspane: global shortcuts not bound ({e}); set them in System Settings -> Shortcuts, the overlay keeps running"
+            ),
+            Ok(reason) => {
+                eprintln!("glasspane: global shortcut portal {reason}");
+                app.quit();
+            }
         }
-        app.quit();
     });
 }
 

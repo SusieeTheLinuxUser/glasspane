@@ -57,11 +57,20 @@ pub fn save_pinned(pinned: bool) {
     }
 }
 
-/// Loads the KeyFile at `path`; `None` if the file is missing or unreadable.
+/// Loads the KeyFile at `path`; `None` if the file is missing. A parse error
+/// (a typo like `position top-left` or a broken `[hud`) is reported with the
+/// offending line; glib keeps the keys parsed before it, so those still apply
+/// and the rest falls back to defaults.
 fn load(path: &Path) -> Option<glib::KeyFile> {
     let file = glib::KeyFile::new();
-    file.load_from_file(path, glib::KeyFileFlags::NONE).ok()?;
-    Some(file)
+    match file.load_from_file(path, glib::KeyFileFlags::NONE) {
+        Ok(()) => Some(file),
+        Err(e) if e.matches(glib::FileError::Noent) => None,
+        Err(e) => {
+            eprintln!("glasspane: could not parse {}: {e}", path.display());
+            Some(file)
+        }
+    }
 }
 
 /// `false` if the file is missing, unreadable, or has no valid `pinned` key.
@@ -107,10 +116,16 @@ pub fn load_opacity() -> f64 {
 pub fn load_opacity_from(path: &Path) -> f64 {
     load(path)
         .and_then(|file| file.string(GROUP, KEY_OPACITY).ok())
-        .and_then(|value| value.trim().parse::<f64>().ok())
+        .and_then(|value| parse_opacity(&value))
         .filter(|v| v.is_finite())
         .map(|v| v.clamp(0.0, 1.0))
         .unwrap_or(1.0)
+}
+
+/// Parses an `[hud] opacity` value; a decimal comma ("0,5") is accepted as
+/// well as a dot. `None` when unparsable.
+fn parse_opacity(value: &str) -> Option<f64> {
+    value.trim().replace(',', ".").parse::<f64>().ok()
 }
 
 /// Writes `pinned` to `path`, creating the parent dir; existing keys are kept.
@@ -131,13 +146,18 @@ pub fn save_pinned_to(path: &Path, pinned: bool) -> Result<(), std::io::Error> {
         std::fs::create_dir_all(dir)?;
     }
     // Load first so other groups, keys, comments and translations survive the
-    // rewrite. Only a missing file starts empty; a broken file is left alone.
+    // rewrite. A missing file starts empty; a file with a typo is reported but
+    // still saved over (glib kept the keys parsed before the broken line), so
+    // pinning keeps working and the file becomes valid again.
     let file = glib::KeyFile::new();
     let flags = glib::KeyFileFlags::KEEP_COMMENTS | glib::KeyFileFlags::KEEP_TRANSLATIONS;
     if let Err(e) = file.load_from_file(path, flags)
         && !e.matches(glib::FileError::Noent)
     {
-        return Err(std::io::Error::other(e));
+        eprintln!(
+            "glasspane: could not parse {}, saving over the broken line: {e}",
+            path.display()
+        );
     }
     file.set_boolean(GROUP, KEY_PINNED, pinned);
     file.save_to_file(path).map_err(std::io::Error::other)
@@ -218,13 +238,34 @@ mod tests {
     }
 
     #[test]
-    fn save_refuses_to_overwrite_broken_file() {
-        let dir = temp_dir("broken");
+    fn broken_line_keeps_settings_parsed_before_it() {
+        let dir = temp_dir("broken-load");
         let path = dir.join("config.ini");
-        let garbage = "not a keyfile {{{\n[other]\nfoo = bar\n";
-        std::fs::write(&path, garbage).unwrap();
-        assert!(save_pinned_to(&path, true).is_err());
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), garbage);
+        std::fs::write(
+            &path,
+            "[hud]\nposition = bottom-left\nopacity = 0.5\nbroken line here\n[display]\nmonitor = DP-1\n",
+        )
+        .unwrap();
+        // The parse error is reported, the keys before the broken line still
+        // apply, and the rest falls back to defaults.
+        assert_eq!(load_position_from(&path), HudPosition::BottomLeft);
+        assert_eq!(load_opacity_from(&path), 0.5);
+        assert!(!load_pinned_from(&path));
+        assert_eq!(load_monitor_from(&path), None, "after the broken line");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_over_broken_file_still_saves_pinned_and_keeps_parsed_keys() {
+        let dir = temp_dir("broken-save");
+        let path = dir.join("config.ini");
+        std::fs::write(&path, "[display]\nmonitor = DP-1\nbroken line {{{\n").unwrap();
+        save_pinned_to(&path, true).unwrap();
+        assert!(load_pinned_from(&path), "pinning still saves over a typo");
+        assert_eq!(load_monitor_from(&path).as_deref(), Some("DP-1"));
+        // The rewritten file parses cleanly again.
+        let file = glib::KeyFile::new();
+        assert!(file.load_from_file(&path, glib::KeyFileFlags::NONE).is_ok());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -382,6 +423,17 @@ mod tests {
             std::fs::write(&path, format!("[hud]\nopacity = {raw}\n")).unwrap();
             assert_eq!(load_opacity_from(&path), want, "opacity = {raw}");
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_opacity_accepts_decimal_comma() {
+        let dir = temp_dir("opacity-comma");
+        let path = dir.join("config.ini");
+        std::fs::write(&path, "[hud]\nopacity = 0,5\n").unwrap();
+        assert_eq!(load_opacity_from(&path), 0.5);
+        std::fs::write(&path, "[hud]\nopacity = 0,25\n").unwrap();
+        assert_eq!(load_opacity_from(&path), 0.25);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

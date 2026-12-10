@@ -54,6 +54,9 @@ window.stats = {
     }
     document.getElementById('clock').textContent = String(data.clock || '');
     var list = document.getElementById('list');
+    // Keep the scroll position across the rebuild so the list does not jump
+    // back to the top on every 2 s refresh.
+    var scrollTop = list.scrollTop;
     list.textContent = '';
     function section(label) {
       var s = document.createElement('div');
@@ -110,6 +113,7 @@ window.stats = {
         sysrow(system[j][0], system[j][1]);
       }
     }
+    list.scrollTop = scrollTop;
     document.body.classList.toggle('pinned', !!data.pinned);
     paint();
   }

@@ -122,24 +122,58 @@ pub fn cpu_temp(hwmon_root: &Path) -> Option<i64> {
     pick_temp(&hwmon_temps(hwmon_root), CPU_HWMON, CPU_LABELS)
 }
 
+/// One temp sensor reading: (hwmonN dir, device name, label, millidegrees).
+type TempReading = (String, String, String, i64);
+
 /// GPU temperature in millidegrees from the hwmon tree at `hwmon_root`.
+/// Several GPU hwmon devices can exist (an amdgpu dGPU plus a Raphael iGPU):
+/// the discrete card exposes more temp sensors (edge, junction, mem, ...)
+/// than the iGPU (edge only), so the device with the most sensors wins instead
+/// of the hottest reading across all of them. Two cards can share one device
+/// name ("amdgpu"), so devices are told apart by their hwmonN dir.
 pub fn gpu_temp(hwmon_root: &Path) -> Option<i64> {
-    pick_temp(&hwmon_temps(hwmon_root), GPU_HWMON, GPU_LABELS)
+    let temps = hwmon_temps(hwmon_root);
+    let gpu: Vec<&TempReading> = temps
+        .iter()
+        .filter(|(_, device, _, _)| GPU_HWMON.contains(&device.as_str()))
+        .collect();
+    let best = gpu
+        .iter()
+        .map(|(hwmon, _, _, _)| hwmon.as_str())
+        .max_by_key(|hwmon| {
+            gpu.iter()
+                .filter(|(h, _, _, _)| h.as_str() == *hwmon)
+                .count()
+        })
+        .map(str::to_string)?;
+    let rows: Vec<TempReading> = gpu
+        .into_iter()
+        .filter(|(h, _, _, _)| h.as_str() == best)
+        .cloned()
+        .collect();
+    pick_temp(&rows, GPU_HWMON, GPU_LABELS)
 }
 
-/// All (device, label, millidegrees) temp sensors under `hwmon_root`:
-/// each hwmonN directory's `name`, and every `tempN_input` with its
-/// `tempN_label` ("tempN" when the label file is missing).
-fn hwmon_temps(hwmon_root: &Path) -> Vec<(String, String, i64)> {
+/// All (hwmonN dir, device, label, millidegrees) temp sensors under
+/// `hwmon_root`: each hwmonN directory's `name`, and every `tempN_input` with
+/// its `tempN_label` ("tempN" when the label file is missing). The dir is
+/// kept because two cards can share one device name (two "amdgpu").
+fn hwmon_temps(hwmon_root: &Path) -> Vec<TempReading> {
     let mut out = Vec::new();
     let Ok(entries) = std::fs::read_dir(hwmon_root) else {
         return out;
     };
     for entry in entries.flatten() {
         let dir = entry.path();
+        let hwmon = entry.file_name().to_string_lossy().into_owned();
         let Some(device) = read_small(&dir.join("name")).map(|s| s.trim().to_string()) else {
             continue;
         };
+        // Only CPU/GPU sensors are ever used; skip the rest (nvme, spd5118,
+        // NIC, ...) before reading any of their temp files.
+        if !CPU_HWMON.contains(&device.as_str()) && !GPU_HWMON.contains(&device.as_str()) {
+            continue;
+        }
         let Ok(files) = std::fs::read_dir(&dir) else {
             continue;
         };
@@ -158,7 +192,7 @@ fn hwmon_temps(hwmon_root: &Path) -> Vec<(String, String, i64)> {
             let label = read_small(&dir.join(format!("temp{n}_label")))
                 .map(|s| s.trim().to_string())
                 .unwrap_or_else(|| format!("temp{n}"));
-            out.push((device.clone(), label, milli));
+            out.push((hwmon.clone(), device.clone(), label, milli));
         }
     }
     out
@@ -167,11 +201,11 @@ fn hwmon_temps(hwmon_root: &Path) -> Vec<(String, String, i64)> {
 /// Picks a temperature among `temps` from the given hwmon devices: the
 /// hottest reading among the preferred labels when any matches, else the
 /// hottest reading overall.
-fn pick_temp(temps: &[(String, String, i64)], devices: &[&str], preferred: &[&str]) -> Option<i64> {
+fn pick_temp(temps: &[TempReading], devices: &[&str], preferred: &[&str]) -> Option<i64> {
     let candidates: Vec<i64> = temps
         .iter()
-        .filter(|(device, _, _)| devices.contains(&device.as_str()))
-        .map(|(_, _, milli)| *milli)
+        .filter(|(_, device, _, _)| devices.contains(&device.as_str()))
+        .map(|(_, _, _, milli)| *milli)
         .collect();
     if candidates.is_empty() {
         return None;
@@ -179,8 +213,8 @@ fn pick_temp(temps: &[(String, String, i64)], devices: &[&str], preferred: &[&st
     for label in preferred {
         let matching: Vec<i64> = temps
             .iter()
-            .filter(|(device, l, _)| devices.contains(&device.as_str()) && l == label)
-            .map(|(_, _, milli)| *milli)
+            .filter(|(_, device, l, _)| devices.contains(&device.as_str()) && l == label)
+            .map(|(_, _, _, milli)| *milli)
             .collect();
         if let Some(max) = matching.into_iter().max() {
             return Some(max);
@@ -331,6 +365,41 @@ mod tests {
             "edge wins over hotter junction"
         );
         assert_eq!(cpu_temp(&dir), None, "nvme is not a CPU sensor");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn gpu_temp_prefers_the_discrete_gpu_over_the_igpu() {
+        let dir = temp_dir("hwmon-two-amdgpu");
+        // dGPU: edge + junction + mem, cooler at idle. iGPU (Raphael): edge
+        // only, but hotter — the hottest-reading rule would pick the iGPU.
+        hwmon_device(
+            &dir,
+            2,
+            "amdgpu",
+            &[("edge", 40000), ("junction", 50000), ("mem", 45000)],
+        );
+        hwmon_device(&dir, 3, "amdgpu", &[("edge", 55000)]);
+        assert_eq!(
+            gpu_temp(&dir),
+            Some(40000),
+            "the dGPU (most sensors) wins over the hotter iGPU edge"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn hwmon_temps_skips_devices_that_are_neither_cpu_nor_gpu() {
+        let dir = temp_dir("hwmon-skip");
+        hwmon_device(&dir, 0, "k10temp", &[("Tctl", 55000)]);
+        // An unrelated device whose temp input is garbled must not matter:
+        // its files are never read.
+        let nvme = dir.join("hwmon1");
+        std::fs::create_dir_all(&nvme).unwrap();
+        std::fs::write(nvme.join("name"), "nvme\n").unwrap();
+        std::fs::write(nvme.join("temp1_input"), "not-a-number\n").unwrap();
+        assert_eq!(cpu_temp(&dir), Some(55000));
+        assert_eq!(gpu_temp(&dir), None);
         std::fs::remove_dir_all(&dir).ok();
     }
 

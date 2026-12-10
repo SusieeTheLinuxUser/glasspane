@@ -16,6 +16,24 @@ An in-game overlay for Linux, in the spirit of Overwolf. Press a hotkey and see-
 - `glasspane --status` prints the detected game, session, today/week/total and the Rig Hub state as text and exits — for scripts and status panels.
 - Written in Rust. KDE Plasma 6 on Wayland is the first target.
 
+## Install
+
+Arch deps:
+
+```sh
+sudo pacman -S --needed gtk4 gtk4-layer-shell webkitgtk-6.0
+```
+
+Build and install the binary and the desktop entry (the desktop entry is what lets the shortcuts portal match the app ID, so the hotkeys bind):
+
+```sh
+cargo build --release
+install -Dm755 target/release/glasspane ~/.local/bin/glasspane
+install -Dm644 data/io.github.SusieeTheLinuxUser.Glasspane.desktop ~/.local/share/applications/io.github.SusieeTheLinuxUser.Glasspane.desktop
+```
+
+Run `glasspane` from a Plasma Wayland session (or pick it in the app launcher). First run: KDE asks to confirm the shortcuts (defaults **Shift+F2** interactive panel, **Shift+F3** pin HUD, **Shift+F4** stats panel); change them later in System Settings → Shortcuts → Glasspane.
+
 ## License
 
 MIT, see [LICENSE](LICENSE).
