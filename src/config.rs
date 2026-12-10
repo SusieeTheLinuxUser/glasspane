@@ -57,18 +57,22 @@ pub fn save_pinned(pinned: bool) {
     }
 }
 
-/// Loads the KeyFile at `path`; `None` if the file is missing. A parse error
-/// (a typo like `position top-left` or a broken `[hud`) is reported with the
-/// offending line; glib keeps the keys parsed before it, so those still apply
-/// and the rest falls back to defaults.
+/// Loads the KeyFile at `path`; `None` if the file is missing or unreadable.
+/// A syntax error (a typo like `position top-left` or a broken `[hud`) is
+/// reported with the offending line; glib keeps the keys parsed before it,
+/// so those still apply and the rest falls back to defaults.
 fn load(path: &Path) -> Option<glib::KeyFile> {
     let file = glib::KeyFile::new();
     match file.load_from_file(path, glib::KeyFileFlags::NONE) {
         Ok(()) => Some(file),
         Err(e) if e.matches(glib::FileError::Noent) => None,
-        Err(e) => {
+        Err(e) if e.is::<glib::KeyFileError>() => {
             eprintln!("glasspane: could not parse {}: {e}", path.display());
             Some(file)
+        }
+        Err(e) => {
+            eprintln!("glasspane: could not read {}: {e}", path.display());
+            None
         }
     }
 }
@@ -146,18 +150,23 @@ pub fn save_pinned_to(path: &Path, pinned: bool) -> Result<(), std::io::Error> {
         std::fs::create_dir_all(dir)?;
     }
     // Load first so other groups, keys, comments and translations survive the
-    // rewrite. A missing file starts empty; a file with a typo is reported but
-    // still saved over (glib kept the keys parsed before the broken line), so
-    // pinning keeps working and the file becomes valid again.
+    // rewrite. A missing file starts empty; a file with a syntax error is
+    // reported but still saved over (glib kept the keys parsed before the
+    // broken line), so pinning keeps working and the file becomes valid again.
+    // Any other I/O error (permissions, ...) must never overwrite the file.
     let file = glib::KeyFile::new();
     let flags = glib::KeyFileFlags::KEEP_COMMENTS | glib::KeyFileFlags::KEEP_TRANSLATIONS;
-    if let Err(e) = file.load_from_file(path, flags)
-        && !e.matches(glib::FileError::Noent)
-    {
-        eprintln!(
-            "glasspane: could not parse {}, saving over the broken line: {e}",
-            path.display()
-        );
+    if let Err(e) = file.load_from_file(path, flags) {
+        if e.matches(glib::FileError::Noent) {
+            // A missing file starts empty.
+        } else if e.is::<glib::KeyFileError>() {
+            eprintln!(
+                "glasspane: could not parse {}, saving over the broken line: {e}",
+                path.display()
+            );
+        } else {
+            return Err(std::io::Error::other(e));
+        }
     }
     file.set_boolean(GROUP, KEY_PINNED, pinned);
     file.save_to_file(path).map_err(std::io::Error::other)
@@ -252,6 +261,22 @@ mod tests {
         assert_eq!(load_opacity_from(&path), 0.5);
         assert!(!load_pinned_from(&path));
         assert_eq!(load_monitor_from(&path), None, "after the broken line");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_refuses_unreadable_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_dir("unreadable");
+        let path = dir.join("config.ini");
+        let content = "[hud]\nposition = top-left\n";
+        std::fs::write(&path, content).unwrap();
+        // Write-only: reading fails with EACCES, an I/O error, not a syntax
+        // error — the file must not be overwritten.
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o200)).unwrap();
+        assert!(save_pinned_to(&path, true).is_err());
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), content);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

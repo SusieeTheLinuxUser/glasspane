@@ -754,7 +754,7 @@ fn build(app: &gtk::Application) {
             // e.g. the user cancelled the KDE shortcut dialog: keep running,
             // the pinned HUD still works and shortcuts can be approved later.
             Err(e) => eprintln!(
-                "glasspane: global shortcuts not bound ({e}); set them in System Settings -> Shortcuts, the overlay keeps running"
+                "glasspane: global shortcuts not bound ({e}); set them in System Settings -> Shortcuts and restart Glasspane; the overlay keeps running"
             ),
             Ok(reason) => {
                 eprintln!("glasspane: global shortcut portal {reason}");
