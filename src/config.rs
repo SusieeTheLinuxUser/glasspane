@@ -274,6 +274,12 @@ mod tests {
         // Write-only: reading fails with EACCES, an I/O error, not a syntax
         // error — the file must not be overwritten.
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o200)).unwrap();
+        if std::fs::read_to_string(&path).is_ok() {
+            // Running as root (e.g. the CI container): permission bits are
+            // not enforced, so this scenario cannot be reproduced.
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
         assert!(save_pinned_to(&path, true).is_err());
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), content);
