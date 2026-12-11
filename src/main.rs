@@ -310,7 +310,9 @@ impl Overlay {
     /// totals come from the history file, the system rows from /sys and /proc
     /// (read-only, size-capped), the clock from the local timezone.
     fn refresh_stats(&self, detected: Option<&game::Game>) {
-        if !self.stats_ready.get() || self.stats_failed.get() {
+        // No 2-second work while the panel is hidden (a pinned HUD alone
+        // must not scan the history and read every hwmon sensor).
+        if !self.stats.get() || !self.stats_ready.get() || self.stats_failed.get() {
             return;
         }
         let now = unix_now();
@@ -729,7 +731,21 @@ fn build(app: &gtk::Application) {
         glib::ControlFlow::Continue
     });
 
-    let o = overlay.clone();
+    // A failed bind (e.g. the KDE dialog was cancelled) is retried when the
+    // app is launched again, since a relaunch only re-activates this instance.
+    let bind_failed = Rc::new(Cell::new(false));
+    let (o, failed) = (overlay.clone(), bind_failed.clone());
+    app.connect_activate(move |app| {
+        if failed.replace(false) {
+            bind_shortcuts(app, o.clone(), failed.clone());
+        }
+    });
+    bind_shortcuts(app, overlay, bind_failed);
+}
+
+/// Binds the global shortcuts and dispatches them; sets `failed` if the bind
+/// fails so the next launch retries it.
+fn bind_shortcuts(app: &gtk::Application, o: Rc<Overlay>, failed: Rc<Cell<bool>>) {
     let app = app.clone();
     glib::spawn_future_local(async move {
         let dispatch = move |id: &str| match id {
@@ -749,10 +765,19 @@ fn build(app: &gtk::Application) {
             _ => {}
         };
         match listen_for_shortcut(dispatch).await {
-            Err(e) => eprintln!("glasspane: global shortcut portal failed: {e}"),
-            Ok(reason) => eprintln!("glasspane: global shortcut portal {reason}"),
+            // e.g. the user cancelled the KDE shortcut dialog: keep running,
+            // the pinned HUD still works and shortcuts can be approved later.
+            Err(e) => {
+                eprintln!(
+                    "glasspane: global shortcuts not bound ({e}); the overlay keeps running, launch Glasspane again to retry"
+                );
+                failed.set(true);
+            }
+            Ok(reason) => {
+                eprintln!("glasspane: global shortcut portal {reason}");
+                app.quit();
+            }
         }
-        app.quit();
     });
 }
 

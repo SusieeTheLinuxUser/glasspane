@@ -48,6 +48,9 @@ window.gear = {
     var rows = document.getElementById('rows');
     var off = document.getElementById('off');
     var panel = document.getElementById('panel');
+    // Keep the scroll position across the rebuild so the list does not jump
+    // back to the top on every 2 s refresh.
+    var scrollTop = rows.scrollTop;
     rows.textContent = '';
     var list = data.rows || [];
     for (var i = 0; i < list.length; i++) {
@@ -66,6 +69,7 @@ window.gear = {
     rows.hidden = !data.running;
     off.hidden = !!data.running;
     panel.textContent = data.running ? String(data.panel || '') : '';
+    rows.scrollTop = scrollTop;
     document.body.classList.toggle('pinned', !!data.pinned);
     paint();
   }
