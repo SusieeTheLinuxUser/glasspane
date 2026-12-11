@@ -32,7 +32,7 @@ install -Dm755 target/release/glasspane ~/.local/bin/glasspane
 install -Dm644 data/io.github.SusieeTheLinuxUser.Glasspane.desktop ~/.local/share/applications/io.github.SusieeTheLinuxUser.Glasspane.desktop
 ```
 
-`~/.local/bin` must be on `PATH` (the default on Arch) — both the `glasspane` command and the desktop entry resolve the binary through `PATH`.
+`~/.local/bin` must be on `PATH` — both the `glasspane` command and the desktop entry resolve the binary through `PATH`.
 
 Run `glasspane` from a Plasma Wayland session (or pick it in the app launcher). First run: KDE asks to confirm the shortcuts (defaults **Shift+F2** interactive panel, **Shift+F3** pin HUD, **Shift+F4** stats panel); change them later in System Settings → Shortcuts → Glasspane.
 

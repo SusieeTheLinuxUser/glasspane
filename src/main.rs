@@ -731,7 +731,21 @@ fn build(app: &gtk::Application) {
         glib::ControlFlow::Continue
     });
 
-    let o = overlay.clone();
+    // A failed bind (e.g. the KDE dialog was cancelled) is retried when the
+    // app is launched again, since a relaunch only re-activates this instance.
+    let bind_failed = Rc::new(Cell::new(false));
+    let (o, failed) = (overlay.clone(), bind_failed.clone());
+    app.connect_activate(move |app| {
+        if failed.replace(false) {
+            bind_shortcuts(app, o.clone(), failed.clone());
+        }
+    });
+    bind_shortcuts(app, overlay, bind_failed);
+}
+
+/// Binds the global shortcuts and dispatches them; sets `failed` if the bind
+/// fails so the next launch retries it.
+fn bind_shortcuts(app: &gtk::Application, o: Rc<Overlay>, failed: Rc<Cell<bool>>) {
     let app = app.clone();
     glib::spawn_future_local(async move {
         let dispatch = move |id: &str| match id {
@@ -753,9 +767,12 @@ fn build(app: &gtk::Application) {
         match listen_for_shortcut(dispatch).await {
             // e.g. the user cancelled the KDE shortcut dialog: keep running,
             // the pinned HUD still works and shortcuts can be approved later.
-            Err(e) => eprintln!(
-                "glasspane: global shortcuts not bound ({e}); set them in System Settings -> Shortcuts and restart Glasspane; the overlay keeps running"
-            ),
+            Err(e) => {
+                eprintln!(
+                    "glasspane: global shortcuts not bound ({e}); the overlay keeps running, launch Glasspane again to retry"
+                );
+                failed.set(true);
+            }
             Ok(reason) => {
                 eprintln!("glasspane: global shortcut portal {reason}");
                 app.quit();

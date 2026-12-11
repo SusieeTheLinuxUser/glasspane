@@ -160,9 +160,14 @@ pub fn save_pinned_to(path: &Path, pinned: bool) -> Result<(), std::io::Error> {
         if e.matches(glib::FileError::Noent) {
             // A missing file starts empty.
         } else if e.is::<glib::KeyFileError>() {
+            // glib drops everything after the broken line, so keep the
+            // original as config.ini.bak first; no backup, no rewrite.
+            let backup = path.with_extension("ini.bak");
+            std::fs::copy(path, &backup)?;
             eprintln!(
-                "glasspane: could not parse {}, saving over the broken line: {e}",
-                path.display()
+                "glasspane: could not parse {}, saving over the broken line (original kept as {}): {e}",
+                path.display(),
+                backup.display()
             );
         } else {
             return Err(std::io::Error::other(e));
@@ -297,6 +302,9 @@ mod tests {
         // The rewritten file parses cleanly again.
         let file = glib::KeyFile::new();
         assert!(file.load_from_file(&path, glib::KeyFileFlags::NONE).is_ok());
+        // The original, broken line included, is kept as a backup.
+        let backup = std::fs::read_to_string(dir.join("config.ini.bak")).unwrap();
+        assert!(backup.contains("broken line {{{"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
