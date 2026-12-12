@@ -25,6 +25,13 @@ pub struct Session {
     resume_at: Option<i64>,
 }
 
+/// Temporary final JSON line when no game was detected after a gap.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PendingResume {
+    pending_resume: i64,
+}
+
 pub struct History {
     path: PathBuf,
     sessions: Vec<Session>,
@@ -53,6 +60,7 @@ impl History {
     /// Never panics.
     pub fn open(path: PathBuf) -> History {
         let mut sessions = Vec::new();
+        let mut pending_resume = None;
         let mut read_failed = false;
         match std::fs::read(&path) {
             Ok(bytes) => {
@@ -62,6 +70,9 @@ impl History {
                     }
                     if let Ok(session) = serde_json::from_slice::<Session>(line) {
                         sessions.push(session);
+                        pending_resume = None;
+                    } else if let Ok(marker) = serde_json::from_slice::<PendingResume>(line) {
+                        pending_resume = Some(marker.pending_resume);
                     }
                 }
             }
@@ -79,7 +90,7 @@ impl History {
             sessions,
             dirty: false,
             last_poll: None,
-            pending_resume: None,
+            pending_resume,
             read_failed,
         }
     }
@@ -93,6 +104,7 @@ impl History {
             let resume = now.saturating_sub(awake);
             if resume.saturating_sub(wall) > SAME_SESSION_SLACK_SECS {
                 self.pending_resume = Some(resume);
+                self.dirty = true;
             }
         }
         self.observe(now, game);
@@ -127,7 +139,10 @@ impl History {
             n if n >= 2 => self.sessions[n - 2].end,
             _ => i64::MIN,
         };
-        if let Some(last) = self.sessions.last_mut()
+        // After a rollback the previous end can reach the resume boundary.
+        // Still split here so a later scan cannot extend across the gap.
+        if resume_at.is_none()
+            && let Some(last) = self.sessions.last_mut()
             && same_game(last, name, app_id)
             && start <= last.end.saturating_add(SAME_SESSION_SLACK_SECS)
         {
@@ -183,7 +198,7 @@ impl History {
         if !self.dirty || self.read_failed {
             return;
         }
-        match write_sessions(&self.path, &self.sessions) {
+        match write_sessions(&self.path, &self.sessions, self.pending_resume) {
             Ok(()) => self.dirty = false,
             Err(e) => eprintln!("glasspane: could not save play history: {e}"),
         }
@@ -254,7 +269,11 @@ impl History {
 
 // ponytail: the whole file is rewritten on each save — fine for thousands of
 // sessions; switch to append-only if it ever grows huge.
-fn write_sessions(path: &Path, sessions: &[Session]) -> std::io::Result<()> {
+fn write_sessions(
+    path: &Path,
+    sessions: &[Session],
+    pending_resume: Option<i64>,
+) -> std::io::Result<()> {
     // A symlinked history file (dotfiles) is written through to its target, so
     // the atomic rename does not replace a link with a plain file. Follow the
     // whole link chain (a dangling chain cannot be canonicalized); the rename
@@ -314,6 +333,14 @@ fn write_sessions(path: &Path, sessions: &[Session]) -> std::io::Result<()> {
             let mut line = serde_json::to_string(session).map_err(std::io::Error::other)?;
             line.push('\n');
             file.write_all(line.as_bytes())?;
+        }
+        if let Some(pending_resume) = pending_resume {
+            let marker = PendingResume { pending_resume };
+            writeln!(
+                file,
+                "{}",
+                serde_json::to_string(&marker).map_err(std::io::Error::other)?
+            )?;
         }
         file.sync_all()?;
         std::fs::rename(&tmp, path)?;
@@ -425,6 +452,41 @@ mod tests {
             })
             .map(|e| e.file_name())
             .collect()
+    }
+
+    #[test]
+    fn missed_game_at_shutdown_keeps_sleep_gap() {
+        let dir = temp_dir("missed-resume");
+        let path = dir.join("sessions.jsonl");
+        let mut h = History::open(path.clone());
+        h.poll(100, 0, Some(("A", None, 90)));
+        h.save_if_dirty();
+        h.poll(3710, 10, None);
+        h.save_if_dirty();
+        let mut h = History::open(path.clone());
+        h.poll(3711, 11, Some(("A", None, 90)));
+        assert_eq!(h.total_between("A", None, 0, 3711), 21);
+        h.save_if_dirty();
+        let mut h = History::open(path);
+        h.poll(3712, 12, Some(("A", None, 90)));
+        assert_eq!(h.sessions.len(), 2);
+        assert_eq!(h.total_between("A", None, 0, 3712), 22);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn rollback_then_sleep_keeps_sleep_gap() {
+        let dir = temp_dir("rollback-sleep");
+        let path = dir.join("sessions.jsonl");
+        let mut h = History::open(path.clone());
+        h.poll(10000, 0, Some(("A", None, 9000)));
+        h.poll(6400, 10, Some(("A", None, 5390)));
+        h.poll(10010, 20, Some(("A", None, 5390)));
+        h.save_if_dirty();
+        let mut h = History::open(path);
+        h.poll(10020, 30, Some(("A", None, 5390)));
+        assert_eq!(h.total_between("A", None, 0, 10020), 1020);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
