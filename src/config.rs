@@ -57,13 +57,54 @@ pub fn save_pinned(pinned: bool) {
     }
 }
 
+/// Loads the key file at `path` into `file`. glib's parser knows only `#`
+/// comments and treats a `;` one (the other INI style) as "not a key-value
+/// pair, group, or comment", dropping everything after it, so after a parse
+/// error the file is loaded again with `;` comment lines turned into `#` ones.
+fn load_key_file(
+    file: &glib::KeyFile,
+    path: &Path,
+    flags: glib::KeyFileFlags,
+) -> Result<(), glib::Error> {
+    let first = file.load_from_file(path, flags);
+    if !first.as_ref().is_err_and(|e| e.is::<glib::KeyFileError>()) {
+        return first;
+    }
+    // Unreadable after all, or not UTF-8 text: report the first error, like
+    // any other I/O error.
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return first;
+    };
+    file.load_from_data(&with_hash_comments(&text), flags)
+}
+
+/// The file's text with `;` comment lines rewritten as `#` comments: only a
+/// line whose first non-blank character is `;`, because a `;` inside a value is
+/// a list separator.
+fn with_hash_comments(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for line in text.split_inclusive('\n') {
+        let first = line
+            .find(|c: char| !matches!(c, ' ' | '\t'))
+            .unwrap_or(line.len());
+        if line[first..].starts_with(';') {
+            out.push_str(&line[..first]);
+            out.push('#');
+            out.push_str(&line[first + 1..]);
+        } else {
+            out.push_str(line);
+        }
+    }
+    out
+}
+
 /// Loads the KeyFile at `path`; `None` if the file is missing or unreadable.
 /// A syntax error (a typo like `position top-left` or a broken `[hud`) is
 /// reported with the offending line; glib keeps the keys parsed before it,
 /// so those still apply and the rest falls back to defaults.
 fn load(path: &Path) -> Option<glib::KeyFile> {
     let file = glib::KeyFile::new();
-    match file.load_from_file(path, glib::KeyFileFlags::NONE) {
+    match load_key_file(&file, path, glib::KeyFileFlags::NONE) {
         Ok(()) => Some(file),
         Err(e) if e.matches(glib::FileError::Noent) => None,
         Err(e) if e.is::<glib::KeyFileError>() => {
@@ -156,7 +197,7 @@ pub fn save_pinned_to(path: &Path, pinned: bool) -> Result<(), std::io::Error> {
     // Any other I/O error (permissions, ...) must never overwrite the file.
     let file = glib::KeyFile::new();
     let flags = glib::KeyFileFlags::KEEP_COMMENTS | glib::KeyFileFlags::KEEP_TRANSLATIONS;
-    if let Err(e) = file.load_from_file(path, flags) {
+    if let Err(e) = load_key_file(&file, path, flags) {
         if e.matches(glib::FileError::Noent) {
             // A missing file starts empty.
         } else if e.is::<glib::KeyFileError>() {
@@ -266,6 +307,49 @@ mod tests {
         assert_eq!(load_opacity_from(&path), 0.5);
         assert!(!load_pinned_from(&path));
         assert_eq!(load_monitor_from(&path), None, "after the broken line");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn semicolon_comment_lines_are_comments() {
+        let dir = temp_dir("semicolon-comments");
+        let path = dir.join("config.ini");
+        std::fs::write(
+            &path,
+            "[hud]\n; where the HUD sits\nposition = bottom-left\nopacity = 0.8\n\n[display]\n  ; indented, main monitor\nmonitor = DP-1\n",
+        )
+        .unwrap();
+        assert_eq!(load_position_from(&path), HudPosition::BottomLeft);
+        assert_eq!(load_opacity_from(&path), 0.8);
+        assert_eq!(load_monitor_from(&path).as_deref(), Some("DP-1"));
+        // A pin save keeps every key and makes no backup: a comment is not a
+        // syntax error.
+        save_pinned_to(&path, true).unwrap();
+        assert!(load_pinned_from(&path));
+        assert_eq!(load_position_from(&path), HudPosition::BottomLeft);
+        assert_eq!(load_opacity_from(&path), 0.8);
+        assert_eq!(load_monitor_from(&path).as_deref(), Some("DP-1"));
+        assert!(!dir.join("config.ini.bak").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn semicolon_inside_a_value_stays_in_the_value() {
+        let dir = temp_dir("semicolon-in-value");
+        let path = dir.join("config.ini");
+        // A `;` after a value is a list separator, not a comment: the value
+        // stays whole and the key after it loads as before.
+        std::fs::write(
+            &path,
+            "[hud]\npinned = true\nstuff = a; b\nposition = top-left\n",
+        )
+        .unwrap();
+        assert_eq!(load_position_from(&path), HudPosition::TopLeft);
+        save_pinned_to(&path, false).unwrap();
+        let file = glib::KeyFile::new();
+        file.load_from_file(&path, glib::KeyFileFlags::NONE)
+            .unwrap();
+        assert_eq!(file.string("hud", "stuff").unwrap(), "a; b");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

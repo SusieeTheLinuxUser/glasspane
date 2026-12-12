@@ -420,13 +420,15 @@ fn local_date_time(now: i64) -> glib::DateTime {
 /// Detects the running game and records it in the history (start comes from
 /// /proc, so a session survives an overlay restart).
 fn detect_and_record(history: &RefCell<history::History>) -> Option<game::Game> {
-    let g = game::detect()?;
+    let game = game::detect();
     let now = unix_now();
-    let start = now - g.elapsed_secs as i64;
+    let observation = game
+        .as_ref()
+        .map(|g| (g.name.as_str(), g.app_id, now - g.elapsed_secs as i64));
     history
         .borrow_mut()
-        .observe(now, Some((&g.name, g.app_id, start)));
-    Some(g)
+        .poll(now, glib::monotonic_time() / 1_000_000, observation);
+    game
 }
 
 /// `None` = the whole surface takes input; an empty region = fully click-through.
@@ -907,6 +909,54 @@ mod tests {
         let text = status_text(Some(g), &h, now_local.to_unix(), &now_local, false);
         assert!(text.starts_with("game: Some Wine Game\n"));
         assert!(!text.contains("(app"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sleep_is_not_play_time() {
+        let dir = temp_dir("clock-gap-sleep");
+        let path = dir.join("sessions.jsonl");
+        let mut h = history::History::open(path.clone());
+        // The game's process started at wall-clock second 970; each poll
+        // gives (wall clock, monotonic clock).
+        for (wall, mono) in [
+            (1000, 0),
+            (1030, 30),
+            // The machine sleeps 8 hours: the wall clock runs on, the
+            // monotonic one stands still.
+            (1030 + 28_800 + 1, 31),
+            (1030 + 28_800 + 31, 61),
+        ] {
+            h.poll(wall, mono, Some(("Deadlock", None, 970)));
+        }
+        // 60 s before the sleep and 31 s after it, as two sessions: the
+        // sleep itself is in neither.
+        assert_eq!(h.total_between("Deadlock", None, i64::MIN, i64::MAX), 91);
+        h.save_if_dirty();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(text.lines().count(), 2, "{text}");
+        // A restart while the process is still alive must not refill the gap.
+        let mut reopened = history::History::open(path);
+        reopened.poll(29_862, 62, Some(("Deadlock", None, 970)));
+        assert_eq!(
+            reopened.total_between("Deadlock", None, i64::MIN, i64::MAX),
+            92
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn forward_clock_step_skips_only_the_jump() {
+        let dir = temp_dir("clock-step");
+        let mut h = history::History::open(dir.join("sessions.jsonl"));
+        h.poll(1000, 0, Some(("A", None, 970)));
+        // A slow poll alone does not split a session.
+        h.poll(5000, 4000, Some(("A", None, 970)));
+        // The wall clock jumps forward by an hour. Process age is still 4040 s.
+        h.poll(8610, 4010, Some(("A", None, 4570)));
+        assert_eq!(h.total_between("A", None, i64::MIN, i64::MAX), 4040);
+        h.poll(8620, 4020, Some(("B", None, 8615)));
+        assert_eq!(h.total_between("B", None, i64::MIN, i64::MAX), 5);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
