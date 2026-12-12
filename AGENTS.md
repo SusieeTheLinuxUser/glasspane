@@ -56,6 +56,8 @@ The info box is an HTML page (`data/panel.html`) in a `webkit6::WebView` since m
 
 ## Status
 
+- Play history compares wall time with Linux monotonic time on every poll. Gaps over 60 s beyond awake time split sessions. The optional JSON field `resume_at` prevents later scans and overlay restarts from restoring the gap. The Session label still shows process age. Sleep before the first poll cannot be inferred.
+
 - 2026-12-02: repo created.
 - 2026-12-02: milestone 1 (proof of concept) code done: click-through overlay, Shift+F2 toggles a panel showing "Game · 2h 13m". Not yet tried on a real desktop.
   - Session time = since the game's earliest process started (`/proc/<pid>/stat`), so it survives overlay restarts.

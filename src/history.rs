@@ -20,12 +20,17 @@ pub struct Session {
     pub start: i64,
     /// Unix seconds.
     pub end: i64,
+    /// Earliest possible start after a detected sleep or clock step.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    resume_at: Option<i64>,
 }
 
 pub struct History {
     path: PathBuf,
     sessions: Vec<Session>,
     dirty: bool,
+    last_poll: Option<(i64, i64)>,
+    pending_resume: Option<i64>,
     /// The file exists but couldn't be read: never save over it this run.
     read_failed: bool,
 }
@@ -73,8 +78,24 @@ impl History {
             path,
             sessions,
             dirty: false,
+            last_poll: None,
+            pending_resume: None,
             read_failed,
         }
+    }
+
+    pub fn poll(&mut self, now: i64, mono: i64, game: Option<(&str, Option<u32>, i64)>) {
+        // Linux monotonic time pauses during suspend. A change in the offset
+        // excludes sleep and clock steps but keeps awake time between polls.
+        // Ignore small changes within the normal relaunch grace period.
+        if let Some((wall, ticks)) = self.last_poll.replace((now, mono)) {
+            let awake = mono.saturating_sub(ticks);
+            let resume = now.saturating_sub(awake);
+            if resume.saturating_sub(wall) > SAME_SESSION_SLACK_SECS {
+                self.pending_resume = Some(resume);
+            }
+        }
+        self.observe(now, game);
     }
 
     /// Records an observation: `(name, app_id, start_unix)` of the running game,
@@ -99,6 +120,8 @@ impl History {
         let Some((name, app_id, start)) = game else {
             return;
         };
+        let resume_at = self.pending_resume.take();
+        let start = start.max(resume_at.unwrap_or(i64::MIN));
         // An earlier start must still not reach into the previous session.
         let prev_end = match self.sessions.len() {
             n if n >= 2 => self.sessions[n - 2].end,
@@ -114,7 +137,10 @@ impl History {
             // wall clock is behind the recorded end (after a rollback this can
             // hold for many polls): keep the recorded start then.
             let start = if now >= old_end {
-                last.start.min(start).max(prev_end).min(end)
+                last.start
+                    .min(start.max(last.resume_at.unwrap_or(i64::MIN)))
+                    .max(prev_end)
+                    .min(end)
             } else {
                 last.start
             };
@@ -137,6 +163,7 @@ impl History {
             start,
             // A backwards clock step must never store an inverted session.
             end: now.max(start),
+            resume_at,
         });
         self.dirty = true;
     }
@@ -379,6 +406,7 @@ mod tests {
             app_id: None,
             start,
             end,
+            resume_at: None,
         }
     }
 
@@ -411,6 +439,7 @@ mod tests {
                 app_id: Some(1422450),
                 start: 900,
                 end: 1000,
+                resume_at: None,
             }]
         );
         // Same game, start jittered by a second: extends end.
@@ -477,12 +506,14 @@ mod tests {
                 app_id: Some(10),
                 start: 100,
                 end: 200,
+                resume_at: None,
             },
             Session {
                 game: "Shared Name".to_string(),
                 app_id: Some(20),
                 start: 300,
                 end: 500,
+                resume_at: None,
             },
         ];
 
@@ -1007,12 +1038,14 @@ mod tests {
                 app_id: Some(10),
                 start: 100,
                 end: 200,
+                resume_at: None,
             },
             Session {
                 game: "B".to_string(),
                 app_id: None,
                 start: 300,
                 end: 500,
+                resume_at: None,
             },
         ];
         // Session has Some(app_id), query None with the same name: not the same game.
@@ -1059,6 +1092,7 @@ mod tests {
                 app_id: Some(7),
                 start: today + 1000,
                 end: today + 5000,
+                resume_at: None,
             },
             // Same name as B, different app id: a separate game.
             Session {
@@ -1066,6 +1100,7 @@ mod tests {
                 app_id: Some(8),
                 start: today + 6000,
                 end: today + 6100,
+                resume_at: None,
             },
         ];
         let totals = h.per_game_totals(&now_local, now);
