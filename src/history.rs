@@ -20,12 +20,24 @@ pub struct Session {
     pub start: i64,
     /// Unix seconds.
     pub end: i64,
+    /// Earliest possible start after a detected sleep or clock step.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    resume_at: Option<i64>,
+}
+
+/// Temporary final JSON line when no game was detected after a gap.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PendingResume {
+    pending_resume: i64,
 }
 
 pub struct History {
     path: PathBuf,
     sessions: Vec<Session>,
     dirty: bool,
+    last_poll: Option<(i64, i64)>,
+    pending_resume: Option<i64>,
     /// The file exists but couldn't be read: never save over it this run.
     read_failed: bool,
 }
@@ -48,6 +60,7 @@ impl History {
     /// Never panics.
     pub fn open(path: PathBuf) -> History {
         let mut sessions = Vec::new();
+        let mut pending_resume = None;
         let mut read_failed = false;
         match std::fs::read(&path) {
             Ok(bytes) => {
@@ -57,6 +70,9 @@ impl History {
                     }
                     if let Ok(session) = serde_json::from_slice::<Session>(line) {
                         sessions.push(session);
+                        pending_resume = None;
+                    } else if let Ok(marker) = serde_json::from_slice::<PendingResume>(line) {
+                        pending_resume = Some(marker.pending_resume);
                     }
                 }
             }
@@ -73,8 +89,25 @@ impl History {
             path,
             sessions,
             dirty: false,
+            last_poll: None,
+            pending_resume,
             read_failed,
         }
+    }
+
+    pub fn poll(&mut self, now: i64, mono: i64, game: Option<(&str, Option<u32>, i64)>) {
+        // Linux monotonic time pauses during suspend. A change in the offset
+        // excludes sleep and clock steps but keeps awake time between polls.
+        // Ignore small changes within the normal relaunch grace period.
+        if let Some((wall, ticks)) = self.last_poll.replace((now, mono)) {
+            let awake = mono.saturating_sub(ticks);
+            let resume = now.saturating_sub(awake);
+            if resume.saturating_sub(wall) > SAME_SESSION_SLACK_SECS {
+                self.pending_resume = Some(resume);
+                self.dirty = true;
+            }
+        }
+        self.observe(now, game);
     }
 
     /// Records an observation: `(name, app_id, start_unix)` of the running game,
@@ -99,12 +132,17 @@ impl History {
         let Some((name, app_id, start)) = game else {
             return;
         };
+        let resume_at = self.pending_resume.take();
+        let start = start.max(resume_at.unwrap_or(i64::MIN));
         // An earlier start must still not reach into the previous session.
         let prev_end = match self.sessions.len() {
             n if n >= 2 => self.sessions[n - 2].end,
             _ => i64::MIN,
         };
-        if let Some(last) = self.sessions.last_mut()
+        // After a rollback the previous end can reach the resume boundary.
+        // Still split here so a later scan cannot extend across the gap.
+        if resume_at.is_none()
+            && let Some(last) = self.sessions.last_mut()
             && same_game(last, name, app_id)
             && start <= last.end.saturating_add(SAME_SESSION_SLACK_SECS)
         {
@@ -114,7 +152,10 @@ impl History {
             // wall clock is behind the recorded end (after a rollback this can
             // hold for many polls): keep the recorded start then.
             let start = if now >= old_end {
-                last.start.min(start).max(prev_end).min(end)
+                last.start
+                    .min(start.max(last.resume_at.unwrap_or(i64::MIN)))
+                    .max(prev_end)
+                    .min(end)
             } else {
                 last.start
             };
@@ -137,6 +178,7 @@ impl History {
             start,
             // A backwards clock step must never store an inverted session.
             end: now.max(start),
+            resume_at,
         });
         self.dirty = true;
     }
@@ -156,7 +198,7 @@ impl History {
         if !self.dirty || self.read_failed {
             return;
         }
-        match write_sessions(&self.path, &self.sessions) {
+        match write_sessions(&self.path, &self.sessions, self.pending_resume) {
             Ok(()) => self.dirty = false,
             Err(e) => eprintln!("glasspane: could not save play history: {e}"),
         }
@@ -227,7 +269,11 @@ impl History {
 
 // ponytail: the whole file is rewritten on each save — fine for thousands of
 // sessions; switch to append-only if it ever grows huge.
-fn write_sessions(path: &Path, sessions: &[Session]) -> std::io::Result<()> {
+fn write_sessions(
+    path: &Path,
+    sessions: &[Session],
+    pending_resume: Option<i64>,
+) -> std::io::Result<()> {
     // A symlinked history file (dotfiles) is written through to its target, so
     // the atomic rename does not replace a link with a plain file. Follow the
     // whole link chain (a dangling chain cannot be canonicalized); the rename
@@ -287,6 +333,14 @@ fn write_sessions(path: &Path, sessions: &[Session]) -> std::io::Result<()> {
             let mut line = serde_json::to_string(session).map_err(std::io::Error::other)?;
             line.push('\n');
             file.write_all(line.as_bytes())?;
+        }
+        if let Some(pending_resume) = pending_resume {
+            let marker = PendingResume { pending_resume };
+            writeln!(
+                file,
+                "{}",
+                serde_json::to_string(&marker).map_err(std::io::Error::other)?
+            )?;
         }
         file.sync_all()?;
         std::fs::rename(&tmp, path)?;
@@ -379,6 +433,7 @@ mod tests {
             app_id: None,
             start,
             end,
+            resume_at: None,
         }
     }
 
@@ -400,6 +455,41 @@ mod tests {
     }
 
     #[test]
+    fn missed_game_at_shutdown_keeps_sleep_gap() {
+        let dir = temp_dir("missed-resume");
+        let path = dir.join("sessions.jsonl");
+        let mut h = History::open(path.clone());
+        h.poll(100, 0, Some(("A", None, 90)));
+        h.save_if_dirty();
+        h.poll(3710, 10, None);
+        h.save_if_dirty();
+        let mut h = History::open(path.clone());
+        h.poll(3711, 11, Some(("A", None, 90)));
+        assert_eq!(h.total_between("A", None, 0, 3711), 21);
+        h.save_if_dirty();
+        let mut h = History::open(path);
+        h.poll(3712, 12, Some(("A", None, 90)));
+        assert_eq!(h.sessions.len(), 2);
+        assert_eq!(h.total_between("A", None, 0, 3712), 22);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn rollback_then_sleep_keeps_sleep_gap() {
+        let dir = temp_dir("rollback-sleep");
+        let path = dir.join("sessions.jsonl");
+        let mut h = History::open(path.clone());
+        h.poll(10000, 0, Some(("A", None, 9000)));
+        h.poll(6400, 10, Some(("A", None, 5390)));
+        h.poll(10010, 20, Some(("A", None, 5390)));
+        h.save_if_dirty();
+        let mut h = History::open(path);
+        h.poll(10020, 30, Some(("A", None, 5390)));
+        assert_eq!(h.total_between("A", None, 0, 10020), 1020);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn observe_extend_and_new_sessions() {
         let dir = temp_dir("observe");
         let mut h = History::open(dir.join("sessions.jsonl"));
@@ -411,6 +501,7 @@ mod tests {
                 app_id: Some(1422450),
                 start: 900,
                 end: 1000,
+                resume_at: None,
             }]
         );
         // Same game, start jittered by a second: extends end.
@@ -477,12 +568,14 @@ mod tests {
                 app_id: Some(10),
                 start: 100,
                 end: 200,
+                resume_at: None,
             },
             Session {
                 game: "Shared Name".to_string(),
                 app_id: Some(20),
                 start: 300,
                 end: 500,
+                resume_at: None,
             },
         ];
 
@@ -1007,12 +1100,14 @@ mod tests {
                 app_id: Some(10),
                 start: 100,
                 end: 200,
+                resume_at: None,
             },
             Session {
                 game: "B".to_string(),
                 app_id: None,
                 start: 300,
                 end: 500,
+                resume_at: None,
             },
         ];
         // Session has Some(app_id), query None with the same name: not the same game.
@@ -1059,6 +1154,7 @@ mod tests {
                 app_id: Some(7),
                 start: today + 1000,
                 end: today + 5000,
+                resume_at: None,
             },
             // Same name as B, different app id: a separate game.
             Session {
@@ -1066,6 +1162,7 @@ mod tests {
                 app_id: Some(8),
                 start: today + 6000,
                 end: today + 6100,
+                resume_at: None,
             },
         ];
         let totals = h.per_game_totals(&now_local, now);
