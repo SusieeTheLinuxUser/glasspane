@@ -306,19 +306,31 @@ impl Overlay {
         self.refresh_stats(detected.as_ref());
     }
 
-    /// Pushes per-game play totals and system info to the stats page. The
-    /// totals come from the history file, the system rows from /sys and /proc
-    /// (read-only, size-capped), the clock from the local timezone.
+    /// Pushes per-game play totals, the most recent sessions and system info
+    /// to the stats page. The totals and sessions come from the history
+    /// file, the system rows from /sys and /proc (read-only, size-capped),
+    /// the clock from the local timezone.
     fn refresh_stats(&self, detected: Option<&game::Game>) {
         // No 2-second work while the panel is hidden (a pinned HUD alone
         // must not scan the history and read every hwmon sensor).
         if !self.stats.get() || !self.stats_ready.get() || self.stats_failed.get() {
             return;
         }
+        /// How many rows the stats panel's "Recent sessions" section shows.
+        const RECENT_SESSIONS: usize = 5;
         let now = unix_now();
         let now_local = local_date_time(now);
+        let current = detected.map(|g| (g.name.as_str(), g.app_id));
         let totals = self.history.borrow().per_game_totals(&now_local, now);
-        let games = web::stats_games(&totals, detected.map(|g| (g.name.as_str(), g.app_id)));
+        let games = web::stats_games(&totals, current);
+        let recent = {
+            let h = self.history.borrow();
+            web::stats_sessions(
+                &h.recent_sessions(now, RECENT_SESSIONS),
+                current,
+                &now_local,
+            )
+        };
         let system = sysinfo::collect();
         let data = web::StatsData {
             clock: now_local
@@ -326,14 +338,19 @@ impl Overlay {
                 .map(|s| s.to_string())
                 .unwrap_or_default(),
             games,
+            recent,
             system,
             opacity: self.opacity,
             pinned: self.pinned_hud(),
         };
         // The view is fixed-width and grows/shrinks with the content, so added
         // rows are never clipped; past the 480 px cap the stats page scrolls.
-        let height =
-            web::stats_view_height(data.games.len(), data.system.len(), data.games.is_empty());
+        let height = web::stats_view_height(
+            data.games.len(),
+            data.system.len(),
+            data.recent.len(),
+            data.games.is_empty(),
+        );
         if self.stats_height.get() != height {
             self.stats_height.set(height);
             self.stats_view.set_size_request(340, height);
@@ -565,7 +582,7 @@ fn build(app: &gtk::Application) {
         stats_ready: Cell::new(false),
         stats_failed: Cell::new(false),
         stats_last: RefCell::new(None),
-        stats_height: Cell::new(web::stats_view_height(0, 0, true)),
+        stats_height: Cell::new(web::stats_view_height(0, 0, 0, true)),
         interactive: Cell::new(false),
         // A pinned HUD comes back after a restart.
         pinned: Cell::new(config::load_pinned()),

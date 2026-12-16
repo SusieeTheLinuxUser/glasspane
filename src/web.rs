@@ -107,12 +107,26 @@ pub struct StatsGame {
     pub current: bool,
 }
 
+/// One row of the stats panel's "Recent sessions" section, already formatted.
+#[derive(serde::Serialize)]
+pub struct StatsSession {
+    pub name: String,
+    /// Session length ("2h 13m"), clipped at now.
+    pub duration: String,
+    /// "Today 18:32" / "Yesterday 21:05" / "Mon 08 Dec 21:05" for the start.
+    pub when: String,
+    /// The currently running game, highlighted in the page.
+    pub current: bool,
+}
+
 /// One refresh of the stats panel, serialized to the stats page as JSON.
 #[derive(serde::Serialize)]
 pub struct StatsData {
     /// Local wall clock ("15:04:05") shown in the header.
     pub clock: String,
     pub games: Vec<StatsGame>,
+    /// Most recent sessions, newest first.
+    pub recent: Vec<StatsSession>,
     /// (label, value) system rows (uptime, load, memory, temps).
     pub system: Vec<(String, String)>,
     /// HUD opacity from config; the page scales its box background alpha.
@@ -146,23 +160,43 @@ pub fn stats_games(
         .collect()
 }
 
-/// The stats panel (data/stats.html): play totals plus system info.
-/// Starts at the empty height; `refresh_stats` resizes it to the content.
+/// Maps recent sessions to "Recent sessions" page rows, marking the
+/// currently running game.
+pub fn stats_sessions(
+    recent: &[history::RecentSession],
+    current: Option<(&str, Option<u32>)>,
+    now_local: &glib::DateTime,
+) -> Vec<StatsSession> {
+    recent
+        .iter()
+        .map(|s| StatsSession {
+            name: s.name.clone(),
+            duration: game::format_elapsed(s.end.saturating_sub(s.start).max(0) as u64),
+            when: history::session_when(s.start, now_local),
+            current: current
+                .is_some_and(|(name, app)| history::same_identity(&s.name, s.app_id, name, app)),
+        })
+        .collect()
+}
+
+/// The stats panel (data/stats.html): play totals, recent sessions plus
+/// system info. Starts at the empty height; `refresh_stats` resizes it to
+/// the content.
 pub fn new_stats_view() -> webkit6::WebView {
     new_view(
         include_str!("../data/stats.html"),
         340,
-        stats_view_height(0, 0, true),
+        stats_view_height(0, 0, 0, true),
     )
 }
 
 /// Height of the stats view for a payload, matching data/stats.html's CSS:
 /// 20 px padding + 18 px header + 4 px list margin, then 20 px per section
-/// label, 36 px per game row (4 px margin + 18 px name line + 14 px sub line)
-/// or 20 px for the "No play history yet" line, and 18 px per system row.
-/// Capped so a long game list cannot cover the screen; stats.html scrolls
-/// whatever does not fit under the cap.
-pub fn stats_view_height(games: usize, system: usize, empty: bool) -> i32 {
+/// label, 36 px per game or session row (4 px margin + 18 px name line + 14 px
+/// sub line) or 20 px for the "No play history yet" line, and 18 px per
+/// system row. Capped so a long list cannot cover the screen; stats.html
+/// scrolls whatever does not fit under the cap.
+pub fn stats_view_height(games: usize, system: usize, recent: usize, empty: bool) -> i32 {
     const PAD_HEAD_MARGIN: i32 = 20 + 18 + 4;
     const SECTION: i32 = 20;
     const GAME: i32 = 36;
@@ -171,6 +205,9 @@ pub fn stats_view_height(games: usize, system: usize, empty: bool) -> i32 {
     const MAX: i32 = 480;
     let mut body = SECTION;
     body += if empty { EMPTY } else { games as i32 * GAME };
+    if recent > 0 {
+        body += SECTION + recent as i32 * GAME;
+    }
     if system > 0 {
         body += SECTION + system as i32 * SYS;
     }
@@ -411,7 +448,7 @@ mod tests {
     }
 
     #[test]
-    fn stats_update_script_pushes_games_and_escapes() {
+    fn stats_update_script_pushes_games_recent_and_escapes() {
         let data = StatsData {
             clock: "15:04:05".to_string(),
             games: vec![StatsGame {
@@ -420,6 +457,12 @@ mod tests {
                 week: "5h 2m".to_string(),
                 total: "61h 9m".to_string(),
                 current: true,
+            }],
+            recent: vec![StatsSession {
+                name: "Other </script>".to_string(),
+                duration: "2h 13m".to_string(),
+                when: "Yesterday 21:05".to_string(),
+                current: false,
             }],
             system: vec![("CPU temp".to_string(), "61 °C".to_string())],
             opacity: 0.8,
@@ -435,9 +478,51 @@ mod tests {
         assert_eq!(back["games"][0]["name"], "Game </script> \"q\"");
         assert_eq!(back["games"][0]["total"], "61h 9m");
         assert_eq!(back["games"][0]["current"], true);
+        assert_eq!(back["recent"][0]["name"], "Other </script>");
+        assert_eq!(back["recent"][0]["duration"], "2h 13m");
+        assert_eq!(back["recent"][0]["when"], "Yesterday 21:05");
+        assert_eq!(back["recent"][0]["current"], false);
         assert_eq!(back["system"][0], serde_json::json!(["CPU temp", "61 °C"]));
         assert_eq!(back["opacity"], 0.8);
         assert_eq!(back["pinned"], false);
+    }
+
+    #[test]
+    fn stats_sessions_formats_and_marks_the_running_game() {
+        // Local-anchored "now" (like the app), so the labels hold in any
+        // runner timezone; mid-December has no DST transitions.
+        let now = glib::DateTime::new(&glib::TimeZone::utc(), 2026, 12, 16, 18, 0, 0.0)
+            .unwrap()
+            .to_unix();
+        let now_local = glib::DateTime::from_unix_local(now).unwrap();
+        let today = history::today_start(&now_local);
+        let yesterday = history::today_start(&now_local.add_days(-1).unwrap());
+        let recent = vec![
+            history::RecentSession {
+                name: "Deadlock".to_string(),
+                app_id: Some(1422450),
+                start: today + 3600,
+                end: today + 3600 + 7980,
+            },
+            history::RecentSession {
+                name: "Other".to_string(),
+                app_id: None,
+                start: yesterday + 21 * 3600,
+                end: yesterday + 21 * 3600 + 60,
+            },
+        ];
+        let rows = stats_sessions(&recent, Some(("Deadlock", Some(1422450))), &now_local);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].name, "Deadlock");
+        assert_eq!(rows[0].duration, "2h 13m");
+        assert_eq!(rows[0].when, "Today 01:00");
+        assert!(rows[0].current, "app id match marks current");
+        assert_eq!(rows[1].duration, "1m");
+        assert_eq!(rows[1].when, "Yesterday 21:00");
+        assert!(!rows[1].current);
+        // No game running: nothing marked.
+        let rows = stats_sessions(&recent, None, &now_local);
+        assert!(rows.iter().all(|r| !r.current));
     }
 
     #[test]
@@ -479,14 +564,18 @@ mod tests {
 
     #[test]
     fn stats_view_height_matches_css() {
-        // empty history, no system rows: pad+head+margin + section + empty line
-        assert_eq!(stats_view_height(0, 0, true), 42 + 20 + 20);
-        // 2 games + 5 system rows: 42 + 20 + 2*36 + 20 + 5*18 = 244
-        assert_eq!(stats_view_height(2, 5, false), 244);
-        // 1 game, no system rows: 42 + 20 + 36
-        assert_eq!(stats_view_height(1, 0, false), 98);
+        // empty history, no recent, no system rows: pad+head+margin + section + empty line
+        assert_eq!(stats_view_height(0, 0, 0, true), 42 + 20 + 20);
+        // 2 games + 5 system rows, no recent: 42 + 20 + 2*36 + 20 + 5*18 = 244
+        assert_eq!(stats_view_height(2, 5, 0, false), 244);
+        // 1 game, no system rows, no recent: 42 + 20 + 36
+        assert_eq!(stats_view_height(1, 0, 0, false), 98);
+        // empty history + 2 recent rows: 42 + 20 + 20 + 20 + 2*36 = 174
+        assert_eq!(stats_view_height(0, 0, 2, true), 174);
+        // 1 game + 3 recent + 2 system rows: 42 + 20 + 36 + 20 + 3*36 + 20 + 2*18 = 282
+        assert_eq!(stats_view_height(1, 2, 3, false), 282);
         // capped, not unbounded
-        assert_eq!(stats_view_height(1000, 1000, false), 480);
+        assert_eq!(stats_view_height(1000, 1000, 1000, false), 480);
     }
 
     #[test]
@@ -496,6 +585,7 @@ mod tests {
             "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'\">"
         ));
         assert!(html.contains("No play history yet"));
+        assert!(html.contains("Recent sessions"));
         assert!(!html.contains("http://"));
         assert!(!html.contains("https://"));
         assert!(!html.contains("innerHTML"));
