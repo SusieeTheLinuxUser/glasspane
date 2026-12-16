@@ -111,19 +111,21 @@ window.stats = {
       var g = games[i];
       list.appendChild(gameRow(g, g.total, 'Today ' + String(g.today) + ' · This week ' + String(g.week)));
     }
+    var system = data.system || [];
+    if (system.length > 0) {
+      section('System');
+      for (var j = 0; j < system.length; j++) {
+        sysrow(system[j][0], system[j][1]);
+      }
+    }
+    // Last, so past the 480 px view cap the recent rows are the ones that
+    // scroll out of view, not the system rows.
     var recent = data.recent || [];
     if (recent.length > 0) {
       section('Recent sessions');
       for (var k = 0; k < recent.length; k++) {
         var r = recent[k];
         list.appendChild(gameRow(r, r.duration, String(r.when)));
-      }
-    }
-    var system = data.system || [];
-    if (system.length > 0) {
-      section('System');
-      for (var j = 0; j < system.length; j++) {
-        sysrow(system[j][0], system[j][1]);
       }
     }
     list.scrollTop = scrollTop;

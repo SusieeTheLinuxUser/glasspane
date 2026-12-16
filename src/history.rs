@@ -269,14 +269,15 @@ impl History {
     /// The `limit` most recent sessions by end time, newest first, for the
     /// stats panel's "Recent sessions" section. `end` is clipped at `now` (a
     /// session still running shows its elapsed so far); sessions that start
-    /// entirely in the future (a legacy or rolled-back file) are skipped.
+    /// entirely in the future (a legacy or rolled-back file) are skipped
+    /// before the limit, so they never use up slots.
     pub fn recent_sessions(&self, now: i64, limit: usize) -> Vec<RecentSession> {
         let mut by_end: Vec<&Session> = self.sessions.iter().collect();
         by_end.sort_by_key(|s| std::cmp::Reverse(s.end));
         by_end
             .into_iter()
-            .take(limit)
             .filter(|s| s.start <= now)
+            .take(limit)
             .map(|s| RecentSession {
                 name: s.game.clone(),
                 app_id: s.app_id,
@@ -1361,6 +1362,26 @@ mod tests {
         assert_eq!(recent.len(), 1, "future-start session is skipped");
         assert_eq!(recent[0].name, "A");
         assert_eq!(recent[0].end, now, "end is clipped at now");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn recent_sessions_skips_future_starts_before_the_limit() {
+        let dir = temp_dir("recent-future-limit");
+        let mut h = History::open(dir.join("sessions.jsonl"));
+        let now = 1_000_000;
+        // Five future-start sessions (clock was ahead) plus two valid ones:
+        // the future ones must not use up the limit.
+        let mut sessions: Vec<Session> = (0..5)
+            .map(|i| session("Future", now + 100 + i, now + 200 + i))
+            .collect();
+        sessions.push(session("A", 100, 200));
+        sessions.push(session("B", 300, 400));
+        h.sessions = sessions;
+        let recent = h.recent_sessions(now, 5);
+        assert_eq!(recent.len(), 2, "future sessions are filtered before take");
+        assert_eq!(recent[0].name, "B");
+        assert_eq!(recent[1].name, "A");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

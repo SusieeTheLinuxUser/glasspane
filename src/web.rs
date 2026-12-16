@@ -167,14 +167,23 @@ pub fn stats_sessions(
     current: Option<(&str, Option<u32>)>,
     now_local: &glib::DateTime,
 ) -> Vec<StatsSession> {
+    // `recent` is newest first, so only the first row matching the running
+    // game is marked: older sessions of the same game are not current.
+    let mut marked = false;
     recent
         .iter()
-        .map(|s| StatsSession {
-            name: s.name.clone(),
-            duration: game::format_elapsed(s.end.saturating_sub(s.start).max(0) as u64),
-            when: history::session_when(s.start, now_local),
-            current: current
-                .is_some_and(|(name, app)| history::same_identity(&s.name, s.app_id, name, app)),
+        .map(|s| {
+            let is_current = !marked
+                && current.is_some_and(|(name, app)| {
+                    history::same_identity(&s.name, s.app_id, name, app)
+                });
+            marked |= is_current;
+            StatsSession {
+                name: s.name.clone(),
+                duration: game::format_elapsed(s.end.saturating_sub(s.start).max(0) as u64),
+                when: history::session_when(s.start, now_local),
+                current: is_current,
+            }
         })
         .collect()
 }
@@ -190,12 +199,14 @@ pub fn new_stats_view() -> webkit6::WebView {
     )
 }
 
-/// Height of the stats view for a payload, matching data/stats.html's CSS:
+/// Height of the stats view for a payload, matching data/stats.html's CSS
+/// (sections render as Play time, then System, then Recent sessions):
 /// 20 px padding + 18 px header + 4 px list margin, then 20 px per section
 /// label, 36 px per game or session row (4 px margin + 18 px name line + 14 px
 /// sub line) or 20 px for the "No play history yet" line, and 18 px per
 /// system row. Capped so a long list cannot cover the screen; stats.html
-/// scrolls whatever does not fit under the cap.
+/// scrolls whatever does not fit under the cap (the recent rows, being
+/// last, are the ones that scroll out of view first).
 pub fn stats_view_height(games: usize, system: usize, recent: usize, empty: bool) -> i32 {
     const PAD_HEAD_MARGIN: i32 = 20 + 18 + 4;
     const SECTION: i32 = 20;
@@ -526,6 +537,36 @@ mod tests {
     }
 
     #[test]
+    fn stats_sessions_marks_only_the_newest_session_of_the_running_game() {
+        let now = glib::DateTime::new(&glib::TimeZone::utc(), 2026, 12, 16, 18, 0, 0.0)
+            .unwrap()
+            .to_unix();
+        let now_local = glib::DateTime::from_unix_local(now).unwrap();
+        let today = history::today_start(&now_local);
+        let yesterday = history::today_start(&now_local.add_days(-1).unwrap());
+        // Same game played yesterday and again now: only the running (newest)
+        // session may be highlighted.
+        let recent = vec![
+            history::RecentSession {
+                name: "Deadlock".to_string(),
+                app_id: Some(1422450),
+                start: today + 3600,
+                end: today + 7200,
+            },
+            history::RecentSession {
+                name: "Deadlock".to_string(),
+                app_id: Some(1422450),
+                start: yesterday + 3600,
+                end: yesterday + 7200,
+            },
+        ];
+        let rows = stats_sessions(&recent, Some(("Deadlock", Some(1422450))), &now_local);
+        assert_eq!(rows.len(), 2);
+        assert!(rows[0].current, "the newest matching session is current");
+        assert!(!rows[1].current, "older sessions of the same game are not");
+    }
+
+    #[test]
     fn stats_games_marks_only_the_running_game() {
         let totals = vec![
             history::GameTotal {
@@ -593,5 +634,17 @@ mod tests {
         // past the 480 px view cap scroll inside #list.
         assert!(html.contains("data.opacity"));
         assert!(html.contains("overflow-y: auto"));
+    }
+
+    #[test]
+    fn stats_html_renders_system_before_recent_sessions() {
+        let html = include_str!("../data/stats.html");
+        // Recent sessions render last, so past the 480 px view cap their
+        // rows are the ones that scroll out of view, not the system rows.
+        let system = html.find("section('System')").expect("system section");
+        let recent = html
+            .find("section('Recent sessions')")
+            .expect("recent section");
+        assert!(system < recent, "system section renders first");
     }
 }
