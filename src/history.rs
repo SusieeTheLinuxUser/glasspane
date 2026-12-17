@@ -306,14 +306,32 @@ fn write_sessions(
     sessions: &[Session],
     pending_resume: Option<i64>,
 ) -> std::io::Result<()> {
-    // A symlinked history file (dotfiles) is written through to its target, so
-    // the atomic rename does not replace a link with a plain file. Follow the
-    // whole link chain (a dangling chain cannot be canonicalized); the rename
-    // then lands on the final target and the intermediate links stay intact.
-    // A chain that loops or runs too deep is an error, never a replaced link.
+    let mut bytes = Vec::new();
+    for session in sessions {
+        let mut line = serde_json::to_string(session).map_err(std::io::Error::other)?;
+        line.push('\n');
+        bytes.extend_from_slice(line.as_bytes());
+    }
+    if let Some(pending_resume) = pending_resume {
+        let marker = PendingResume { pending_resume };
+        let line = serde_json::to_string(&marker).map_err(std::io::Error::other)?;
+        bytes.extend_from_slice(line.as_bytes());
+        bytes.push(b'\n');
+    }
+    atomic_write(path, &bytes)
+}
+
+/// Atomically rewrites `path` with `bytes` (tmp file + fsync + rename), following
+/// a symlink chain to its final target so a linked file (dotfiles) is written
+/// through and the intermediate links stay intact. The existing file's mode is
+/// kept. Shared by the play history and the notes file.
+pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    // Follow the whole link chain (a dangling chain cannot be canonicalized);
+    // the rename then lands on the final target. A chain that loops or runs
+    // too deep is an error, never a replaced link.
     let Some(resolved) = resolve_links(path) else {
         return Err(std::io::Error::other(
-            "glasspane: play history path is a symlink chain that loops or is too deep",
+            "glasspane: path is a symlink chain that loops or is too deep",
         ));
     };
     let path = resolved.as_path();
@@ -324,7 +342,7 @@ fn write_sessions(
     std::fs::create_dir_all(dir)?;
     // The tmp file gets a unique name and is created exclusively
     // (O_CREAT|O_EXCL): a plain <name>.tmp could collide with a symlink (say
-    // the chain sessions.jsonl -> target.<pid>.0.tmp -> target), and
+    // the chain notes.txt -> target.<pid>.0.tmp -> target), and
     // File::create would follow that link and truncate the real target before
     // the rename. On collision, try the next name; an occupied pathname is
     // never removed here — only a tmp file this save created is cleaned up.
@@ -334,11 +352,16 @@ fn write_sessions(
         let mut tmp_name = base.clone();
         tmp_name.push(format!(".{}.{attempt}.tmp", std::process::id()));
         let candidate = path.with_file_name(&tmp_name);
-        match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&candidate)
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        // A new file is private (0600); an existing file's mode is copied
+        // over it below, so user choices stay.
+        #[cfg(unix)]
         {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        match opts.open(&candidate) {
             Ok(file) => {
                 created = Some((candidate, file));
                 break;
@@ -349,11 +372,11 @@ fn write_sessions(
     }
     let Some((tmp, mut file)) = created else {
         return Err(std::io::Error::other(
-            "glasspane: no free temporary name for the play history save",
+            "glasspane: no free temporary name for the save",
         ));
     };
     let outcome = (|file: &mut std::fs::File| -> std::io::Result<()> {
-        // Keep the existing file's mode: a 0600 history must not come back 0644.
+        // Keep the existing file's mode: a 0600 file must not come back 0644.
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -361,19 +384,7 @@ fn write_sessions(
                 file.set_permissions(std::fs::Permissions::from_mode(meta.permissions().mode()))?;
             }
         }
-        for session in sessions {
-            let mut line = serde_json::to_string(session).map_err(std::io::Error::other)?;
-            line.push('\n');
-            file.write_all(line.as_bytes())?;
-        }
-        if let Some(pending_resume) = pending_resume {
-            let marker = PendingResume { pending_resume };
-            writeln!(
-                file,
-                "{}",
-                serde_json::to_string(&marker).map_err(std::io::Error::other)?
-            )?;
-        }
+        file.write_all(bytes)?;
         file.sync_all()?;
         std::fs::rename(&tmp, path)?;
         // fsync the directory too, so the rename itself survives a power cut.

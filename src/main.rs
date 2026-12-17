@@ -6,6 +6,7 @@ mod config;
 mod game;
 mod gear;
 mod history;
+mod notes;
 mod sysinfo;
 mod web;
 
@@ -25,6 +26,8 @@ const PIN_SHORTCUT_ID: &str = "pin";
 const PIN_TRIGGER: &str = "SHIFT+F3";
 const STATS_SHORTCUT_ID: &str = "stats";
 const STATS_TRIGGER: &str = "SHIFT+F4";
+const NOTES_SHORTCUT_ID: &str = "notes";
+const NOTES_TRIGGER: &str = "SHIFT+F5";
 
 /// The native panel CSS with the HUD opacity from config folded into the
 /// background alphas (the HTML pages scale their box alpha the same way).
@@ -180,12 +183,26 @@ struct Overlay {
     stats_last: RefCell<Option<String>>,
     /// Current stats view height, so the view is only resized when rows change.
     stats_height: Cell<i32>,
+    /// Notes panel (editable text) webview; hidden until its page finished loading.
+    notes_view: webkit6::WebView,
+    /// The notes page finished loading and is usable.
+    notes_ready: Cell<bool>,
+    /// The notes page failed for good; the panel is hidden for the rest of the run.
+    notes_failed: Cell<bool>,
+    /// Last notes payload pushed to the page, to skip no-change pushes (a
+    /// push would reset the textarea's cursor while the user types).
+    notes_last: RefCell<Option<String>>,
     /// Interactive: panel shown, dimmed, whole surface takes clicks and keys.
     interactive: Cell<bool>,
     /// Pinned: panel shown but still click-through (never takes clicks or keys).
     pinned: Cell<bool>,
     /// Stats panel shown (own toggle, not persisted, never takes input).
     stats: Cell<bool>,
+    /// Notes panel shown (own toggle, not persisted). Unlike stats it takes
+    /// clicks and keys, so the textarea can be edited; Escape closes it.
+    notes: Cell<bool>,
+    /// The notes text, edited from the panel and saved every 30 s and on exit.
+    notes_store: RefCell<notes::Notes>,
     /// HUD opacity from `[hud] opacity` (constant for the run).
     opacity: f64,
     /// Play history, updated on every detection and saved every 30 s.
@@ -194,15 +211,17 @@ struct Overlay {
 
 impl Overlay {
     /// Derives everything from the flags: panel visible = interactive || pinned
-    /// || stats, dimming + keyboard grab + full input region = interactive only.
+    /// || stats || notes; dimming + keyboard grab + full input region =
+    /// interactive || notes (the notes textarea must be typeable).
     fn apply(&self) {
-        let interactive = self.interactive.get();
+        let takes_input = self.interactive.get() || self.notes.get();
         let pinned = self.pinned.get();
         let stats = self.stats.get();
-        if interactive || pinned || stats {
+        let notes = self.notes.get();
+        if takes_input || pinned || stats {
             self.refresh();
         }
-        if interactive {
+        if takes_input {
             self.window.add_css_class("interactive");
         } else {
             self.window.remove_css_class("interactive");
@@ -212,18 +231,20 @@ impl Overlay {
         } else {
             self.window.remove_css_class("pinned");
         }
-        self.panel.set_visible(interactive || pinned || stats);
-        // The stats view follows its own toggle even while the parent panel
-        // stays visible through pinned/interactive; it only shows once its
-        // page loaded and did not fail for good.
+        self.panel.set_visible(takes_input || pinned || stats);
+        // The stats and notes views follow their own toggles even while the
+        // parent panel stays visible through pinned/interactive; they only
+        // show once their page loaded and did not fail for good.
         self.stats_view
             .set_visible(stats && self.stats_ready.get() && !self.stats_failed.get());
-        self.window.set_keyboard_mode(if interactive {
+        self.notes_view
+            .set_visible(notes && self.notes_ready.get() && !self.notes_failed.get());
+        self.window.set_keyboard_mode(if takes_input {
             KeyboardMode::Exclusive
         } else {
             KeyboardMode::None
         });
-        set_input_region(&self.window, interactive);
+        set_input_region(&self.window, takes_input);
     }
 
     fn refresh(&self) {
@@ -304,6 +325,35 @@ impl Overlay {
         }
         self.refresh_gear();
         self.refresh_stats(detected.as_ref());
+        self.refresh_notes();
+    }
+
+    /// Pushes the notes text to the notes page. Skipped while the payload is
+    /// unchanged, so a 2 s refresh never resets the textarea's cursor while
+    /// the user is typing (their edits come back through the message handler
+    /// and become the next payload).
+    fn refresh_notes(&self) {
+        if !self.notes.get() || !self.notes_ready.get() || self.notes_failed.get() {
+            return;
+        }
+        let data = web::NotesData {
+            text: self.notes_store.borrow().text().to_string(),
+            opacity: self.opacity,
+            pinned: self.pinned_hud(),
+            save_ok: self.notes_store.borrow().save_ok(),
+        };
+        let script = web::notes_update_script(&data);
+        if self.notes_last.borrow().as_deref() == Some(script.as_str()) {
+            return;
+        }
+        self.notes_last.replace(Some(script.clone()));
+        self.notes_view.evaluate_javascript(
+            &script,
+            None,
+            None,
+            None::<&gtk::gio::Cancellable>,
+            |_| {},
+        );
     }
 
     /// Pushes per-game play totals, the most recent sessions and system info
@@ -406,9 +456,9 @@ impl Overlay {
         );
     }
 
-    /// Pinned look (lighter box): pinned and not interactive, same as the native css class.
+    /// Pinned look (lighter box): pinned and not taking input, same as the native css class.
     fn pinned_hud(&self) -> bool {
-        self.pinned.get() && !self.interactive.get()
+        self.pinned.get() && !self.interactive.get() && !self.notes.get()
     }
 
     /// The HTML panel is unusable for the rest of the run: show the native box again.
@@ -553,10 +603,15 @@ fn build(app: &gtk::Application) {
     stats_view.set_visible(false);
     stats_view.set_margin_top(10);
 
+    let notes_view = web::new_notes_view();
+    notes_view.set_visible(false);
+    notes_view.set_margin_top(10);
+
     panel.append(&native);
     panel.append(&web_view);
     panel.append(&gear_view);
     panel.append(&stats_view);
+    panel.append(&notes_view);
     panel.set_visible(false);
     window.set_child(Some(&panel));
 
@@ -583,13 +638,19 @@ fn build(app: &gtk::Application) {
         stats_failed: Cell::new(false),
         stats_last: RefCell::new(None),
         stats_height: Cell::new(web::stats_view_height(0, 0, 0, true)),
+        notes_view,
+        notes_ready: Cell::new(false),
+        notes_failed: Cell::new(false),
+        notes_last: RefCell::new(None),
         interactive: Cell::new(false),
         // A pinned HUD comes back after a restart.
         pinned: Cell::new(config::load_pinned()),
-        // The stats panel is an in-memory toggle, not persisted.
+        // The stats and notes panels are in-memory toggles, not persisted.
         stats: Cell::new(false),
+        notes: Cell::new(false),
         opacity,
         history: RefCell::new(history::History::open_default()),
+        notes_store: RefCell::new(notes::Notes::open_default()),
     });
     overlay.apply();
 
@@ -682,12 +743,65 @@ fn build(app: &gtk::Application) {
             o.stats_view.set_visible(false);
         });
 
+    // The notes panel has no native fallback either: if its page fails, hide
+    // it for the rest of the run and keep the info, gear and stats panels.
+    let o = overlay.clone();
+    overlay.notes_view.connect_load_changed(move |_, event| {
+        if event == webkit6::LoadEvent::Finished && !o.notes_ready.get() && !o.notes_failed.get() {
+            o.notes_ready.set(true);
+            // apply() shows the view only when the notes toggle is on and
+            // pushes the current notes once the page can receive them.
+            o.apply();
+        }
+    });
+    let o = overlay.clone();
+    overlay
+        .notes_view
+        .connect_load_failed(move |_, _, uri, err| {
+            eprintln!("glasspane: notes panel failed, hiding it: {uri}: {err}");
+            o.notes_failed.set(true);
+            // Release the keyboard/mouse the notes toggle had grabbed.
+            o.notes.set(false);
+            o.notes_view.set_visible(false);
+            o.apply();
+            true
+        });
+    let o = overlay.clone();
+    overlay
+        .notes_view
+        .connect_web_process_terminated(move |_, reason| {
+            eprintln!(
+                "glasspane: notes panel failed, hiding it: web process terminated ({reason:?})"
+            );
+            o.notes_failed.set(true);
+            o.notes.set(false);
+            o.notes_view.set_visible(false);
+            o.apply();
+        });
+    // The notes page posts its edits through the script message handler (see
+    // web::new_notes_view); store them, and they are saved every 30 s, when the
+    // panel is closed and on exit.
+    if let Some(ucm) = overlay.notes_view.user_content_manager() {
+        let o = overlay.clone();
+        ucm.connect_script_message_received(
+            Some(web::NOTES_MESSAGE_HANDLER),
+            move |_, value: &webkit6::javascriptcore::Value| {
+                if value.is_string() {
+                    o.notes_store
+                        .borrow_mut()
+                        .set_text(value.to_str().to_string());
+                }
+            },
+        );
+    }
+
     // Persist the play history on shutdown, recording the running game first so
     // the time since the last 30 s poll is not lost.
     let o = overlay.clone();
     app.connect_shutdown(move |_| {
         detect_and_record(&o.history);
         o.history.borrow_mut().save_if_dirty();
+        o.notes_store.borrow_mut().save_if_dirty();
     });
 
     // GApplication ignores SIGTERM/SIGINT, so a logout or Ctrl+C would kill us
@@ -725,8 +839,11 @@ fn build(app: &gtk::Application) {
     keys.set_propagation_phase(gtk::PropagationPhase::Capture);
     let o = overlay.clone();
     keys.connect_key_pressed(move |_, key, _, _| {
-        if key == gdk::Key::Escape && o.interactive.get() {
+        // Escape also leaves the notes panel, so the keyboard grab is never a trap.
+        if key == gdk::Key::Escape && (o.interactive.get() || o.notes.get()) {
             o.interactive.set(false);
+            o.notes.set(false);
+            o.notes_store.borrow_mut().save_if_dirty();
             o.apply();
             return glib::Propagation::Stop;
         }
@@ -736,17 +853,18 @@ fn build(app: &gtk::Application) {
 
     let o = overlay.clone();
     glib::timeout_add_seconds_local(2, move || {
-        if o.interactive.get() || o.pinned.get() || o.stats.get() {
+        if o.interactive.get() || o.pinned.get() || o.stats.get() || o.notes.get() {
             o.refresh();
         }
         glib::ControlFlow::Continue
     });
 
-    // Track play time even while the panel is hidden; save every 30 s.
+    // Track play time even while the panel is hidden; save history and notes every 30 s.
     let o = overlay.clone();
     glib::timeout_add_seconds_local(30, move || {
         detect_and_record(&o.history);
         o.history.borrow_mut().save_if_dirty();
+        o.notes_store.borrow_mut().save_if_dirty();
         glib::ControlFlow::Continue
     });
 
@@ -781,6 +899,38 @@ fn bind_shortcuts(app: &gtk::Application, o: Rc<Overlay>, failed: Rc<Cell<bool>>
                 o.stats.set(!o.stats.get());
                 o.apply();
             }
+            NOTES_SHORTCUT_ID => {
+                // A notes page that failed for good stays off: showing it
+                // would dim the screen and grab the keyboard with nothing there.
+                if o.notes_failed.get() {
+                    eprintln!("glasspane: the notes panel is unavailable this run");
+                    return;
+                }
+                let turning_on = !o.notes.get();
+                o.notes.set(turning_on);
+                if turning_on {
+                    // Pick up edits made to notes.txt outside the overlay,
+                    // as long as we have no unsaved edits of our own.
+                    o.notes_store.borrow_mut().reload_if_clean();
+                } else {
+                    // Closing the panel saves the notes right away.
+                    o.notes_store.borrow_mut().save_if_dirty();
+                }
+                o.apply();
+                // Focus the textarea so typing works without clicking first.
+                // Runs after the payload push above (evaluate_javascript
+                // calls run in order), so the pushed text is in place.
+                if turning_on && o.notes_ready.get() && !o.notes_failed.get() {
+                    o.notes_view.grab_focus();
+                    o.notes_view.evaluate_javascript(
+                        web::NOTES_FOCUS_SCRIPT,
+                        None,
+                        None,
+                        None::<&gtk::gio::Cancellable>,
+                        |_| {},
+                    );
+                }
+            }
             _ => {}
         };
         match listen_for_shortcut(dispatch).await {
@@ -814,6 +964,8 @@ async fn listen_for_shortcut(on_shortcut: impl Fn(&str)) -> ashpd::Result<&'stat
             .preferred_trigger(PIN_TRIGGER),
         NewShortcut::new(STATS_SHORTCUT_ID, "Show or hide the stats panel")
             .preferred_trigger(STATS_TRIGGER),
+        NewShortcut::new(NOTES_SHORTCUT_ID, "Show or hide the notes panel")
+            .preferred_trigger(NOTES_TRIGGER),
     ];
     // Subscribe before binding so a signal sent right after the bind is not missed.
     let activated = portal.receive_activated().await?;
@@ -822,7 +974,12 @@ async fn listen_for_shortcut(on_shortcut: impl Fn(&str)) -> ashpd::Result<&'stat
         .bind_shortcuts(&session, &shortcuts, None, Default::default())
         .await?
         .response()?;
-    for id in [SHORTCUT_ID, PIN_SHORTCUT_ID, STATS_SHORTCUT_ID] {
+    for id in [
+        SHORTCUT_ID,
+        PIN_SHORTCUT_ID,
+        STATS_SHORTCUT_ID,
+        NOTES_SHORTCUT_ID,
+    ] {
         if !bound.shortcuts().iter().any(|s| s.id() == id) {
             eprintln!(
                 "glasspane: the portal did not bind shortcut \"{id}\"; set it in System Settings -> Shortcuts"
