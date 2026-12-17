@@ -77,6 +77,28 @@ window.stats = {
       row.appendChild(v);
       list.appendChild(row);
     }
+    // One two-line row (name + right-aligned value over a sub line), used by
+    // both the per-game totals and the recent sessions.
+    function gameRow(g, value, subText) {
+      var row = document.createElement('div');
+      row.className = 'game' + (g.current ? ' current' : '');
+      var top = document.createElement('div');
+      top.className = 'name-row';
+      var name = document.createElement('span');
+      name.className = 'name';
+      name.textContent = String(g.name);
+      var val = document.createElement('span');
+      val.className = 'total';
+      val.textContent = String(value);
+      top.appendChild(name);
+      top.appendChild(val);
+      var sub = document.createElement('div');
+      sub.className = 'sub';
+      sub.textContent = subText;
+      row.appendChild(top);
+      row.appendChild(sub);
+      return row;
+    }
     section('Play time');
     var games = data.games || [];
     if (games.length === 0) {
@@ -87,24 +109,7 @@ window.stats = {
     }
     for (var i = 0; i < games.length; i++) {
       var g = games[i];
-      var row = document.createElement('div');
-      row.className = 'game' + (g.current ? ' current' : '');
-      var top = document.createElement('div');
-      top.className = 'name-row';
-      var name = document.createElement('span');
-      name.className = 'name';
-      name.textContent = String(g.name);
-      var total = document.createElement('span');
-      total.className = 'total';
-      total.textContent = String(g.total);
-      top.appendChild(name);
-      top.appendChild(total);
-      var sub = document.createElement('div');
-      sub.className = 'sub';
-      sub.textContent = 'Today ' + String(g.today) + ' · This week ' + String(g.week);
-      row.appendChild(top);
-      row.appendChild(sub);
-      list.appendChild(row);
+      list.appendChild(gameRow(g, g.total, 'Today ' + String(g.today) + ' · This week ' + String(g.week)));
     }
     var system = data.system || [];
     if (system.length > 0) {
@@ -113,12 +118,22 @@ window.stats = {
         sysrow(system[j][0], system[j][1]);
       }
     }
+    // Last, so past the 480 px view cap the recent rows are the ones that
+    // scroll out of view, not the system rows.
+    var recent = data.recent || [];
+    if (recent.length > 0) {
+      section('Recent sessions');
+      for (var k = 0; k < recent.length; k++) {
+        var r = recent[k];
+        list.appendChild(gameRow(r, r.duration, String(r.when)));
+      }
+    }
     list.scrollTop = scrollTop;
     document.body.classList.toggle('pinned', !!data.pinned);
     paint();
   }
 };
-window.stats.update({ clock: '', games: [], system: [], opacity: 1, pinned: false });
+window.stats.update({ clock: '', games: [], recent: [], system: [], opacity: 1, pinned: false });
 </script>
 </body>
 </html>

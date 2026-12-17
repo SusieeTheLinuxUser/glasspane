@@ -265,6 +265,38 @@ impl History {
         out.sort_by(|a, b| b.total.cmp(&a.total).then_with(|| a.name.cmp(&b.name)));
         out
     }
+
+    /// The `limit` most recent sessions by end time, newest first, for the
+    /// stats panel's "Recent sessions" section. `end` is clipped at `now` (a
+    /// session still running shows its elapsed so far); sessions that start
+    /// entirely in the future (a legacy or rolled-back file) are skipped
+    /// before the limit, so they never use up slots.
+    pub fn recent_sessions(&self, now: i64, limit: usize) -> Vec<RecentSession> {
+        let mut by_end: Vec<&Session> = self.sessions.iter().collect();
+        by_end.sort_by_key(|s| std::cmp::Reverse(s.end));
+        by_end
+            .into_iter()
+            .filter(|s| s.start <= now)
+            .take(limit)
+            .map(|s| RecentSession {
+                name: s.game.clone(),
+                app_id: s.app_id,
+                start: s.start,
+                end: s.end.min(now),
+            })
+            .collect()
+    }
+}
+
+/// One row of the stats panel's "Recent sessions" section.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecentSession {
+    pub name: String,
+    pub app_id: Option<u32>,
+    /// Unix seconds, as recorded.
+    pub start: i64,
+    /// Unix seconds, clipped at the `now` passed to `recent_sessions`.
+    pub end: i64,
 }
 
 // ponytail: the whole file is rewritten on each save — fine for thousands of
@@ -391,6 +423,44 @@ pub fn today_start(now_local: &glib::DateTime) -> i64 {
 /// `now_local`'s own timezone; add_days keeps wall-clock time, so DST is handled.
 pub fn week_start(now_local: &glib::DateTime) -> i64 {
     midnight(now_local, -(now_local.day_of_week() - 1)).to_unix()
+}
+
+/// "When" label for a session's start in the local timezone: "Today 18:32",
+/// "Yesterday 21:05", otherwise "Mon 08 Dec 21:05" (plus the year when it is
+/// not this year). Empty when the timestamp is out of glib's range.
+pub fn session_when(start: i64, now_local: &glib::DateTime) -> String {
+    let Some(at) = glib::DateTime::from_unix_local(start).ok() else {
+        return String::new();
+    };
+    // Compare day boundaries in the session's own (local) timezone, so the
+    // label is right even if `now_local` was built in another zone.
+    let Some(now_at) = glib::DateTime::from_unix_local(now_local.to_unix()).ok() else {
+        return String::new();
+    };
+    let time = at
+        .format("%H:%M")
+        .map(|t| t.to_string())
+        .unwrap_or_default();
+    let today = today_start(&now_at);
+    let day = today_start(&at);
+    let yesterday = midnight(&now_at, -1).to_unix();
+    if day == today {
+        format!("Today {time}")
+    } else if day == yesterday {
+        format!("Yesterday {time}")
+    } else if at.year() == now_at.year() {
+        let date = at
+            .format("%a %d %b ")
+            .map(|d| d.to_string())
+            .unwrap_or_default();
+        format!("{date}{time}")
+    } else {
+        let date = at
+            .format("%a %d %b %Y ")
+            .map(|d| d.to_string())
+            .unwrap_or_default();
+        format!("{date}{time}")
+    }
 }
 
 /// Midnight of the day `day_offset` days away from `now_local`'s day.
@@ -1246,5 +1316,105 @@ mod tests {
         // == 2026-11-29 23:00 UTC.
         assert_eq!(now.day_of_week(), 3);
         assert_eq!(week_start(&now), 1795993200);
+    }
+
+    #[test]
+    fn recent_sessions_newest_first_with_limit() {
+        let dir = temp_dir("recent-order");
+        let mut h = History::open(dir.join("sessions.jsonl"));
+        let now = 1_000_000;
+        h.sessions = vec![
+            session("A", 100, 200),
+            Session {
+                game: "B".to_string(),
+                app_id: Some(7),
+                start: 300,
+                end: 900,
+                resume_at: None,
+            },
+            session("C", 400, 500),
+        ];
+        let recent = h.recent_sessions(now, 2);
+        assert_eq!(recent.len(), 2);
+        assert_eq!(recent[0].name, "B", "largest end first");
+        assert_eq!(recent[0].app_id, Some(7));
+        assert_eq!((recent[0].start, recent[0].end), (300, 900));
+        assert_eq!(recent[1].name, "C");
+        // limit 0 and empty history give nothing.
+        assert!(h.recent_sessions(now, 0).is_empty());
+        let empty = History::open(dir.join("missing.jsonl"));
+        assert!(empty.recent_sessions(now, 5).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn recent_sessions_clips_end_at_now_and_skips_future_starts() {
+        let dir = temp_dir("recent-clip");
+        let mut h = History::open(dir.join("sessions.jsonl"));
+        let now = 1_000_000;
+        h.sessions = vec![
+            // Still running: end reaches past now, clipped to now.
+            session("A", now - 100, now + 500),
+            // Legacy/rolled-back file: starts in the future, skipped.
+            session("B", now + 10, now + 20),
+        ];
+        let recent = h.recent_sessions(now, 10);
+        assert_eq!(recent.len(), 1, "future-start session is skipped");
+        assert_eq!(recent[0].name, "A");
+        assert_eq!(recent[0].end, now, "end is clipped at now");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn recent_sessions_skips_future_starts_before_the_limit() {
+        let dir = temp_dir("recent-future-limit");
+        let mut h = History::open(dir.join("sessions.jsonl"));
+        let now = 1_000_000;
+        // Five future-start sessions (clock was ahead) plus two valid ones:
+        // the future ones must not use up the limit.
+        let mut sessions: Vec<Session> = (0..5)
+            .map(|i| session("Future", now + 100 + i, now + 200 + i))
+            .collect();
+        sessions.push(session("A", 100, 200));
+        sessions.push(session("B", 300, 400));
+        h.sessions = sessions;
+        let recent = h.recent_sessions(now, 5);
+        assert_eq!(recent.len(), 2, "future sessions are filtered before take");
+        assert_eq!(recent[0].name, "B");
+        assert_eq!(recent[1].name, "A");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn session_when_labels_today_yesterday_and_older() {
+        // Anchor "now" in the local timezone (like the app does), so the
+        // expectations hold in any runner timezone; mid-December has no DST
+        // transitions, so adding hours to a local midnight stays same-day.
+        let now = glib::DateTime::new(&glib::TimeZone::utc(), 2026, 12, 16, 18, 0, 0.0)
+            .unwrap()
+            .to_unix();
+        let now_local = glib::DateTime::from_unix_local(now).unwrap();
+        let today = today_start(&now_local);
+        let yesterday = today_start(&now_local.add_days(-1).unwrap());
+        assert_eq!(
+            session_when(today + 9 * 3600 + 5 * 60, &now_local),
+            "Today 09:05"
+        );
+        assert_eq!(
+            session_when(yesterday + 21 * 3600 + 5 * 60, &now_local),
+            "Yesterday 21:05"
+        );
+        // 2026-12-08 was a Tuesday, same year: no year in the label.
+        let older = glib::DateTime::from_local(2026, 12, 8, 21, 5, 0.0)
+            .unwrap()
+            .to_unix();
+        assert_eq!(session_when(older, &now_local), "Tue 08 Dec 21:05");
+        // 2025-12-08 was a Monday, another year: the year is shown.
+        let last_year = glib::DateTime::from_local(2025, 12, 8, 21, 5, 0.0)
+            .unwrap()
+            .to_unix();
+        assert_eq!(session_when(last_year, &now_local), "Mon 08 Dec 2025 21:05");
+        // A session exactly at today's midnight is "Today", not "Yesterday".
+        assert_eq!(session_when(today, &now_local), "Today 00:00");
     }
 }
