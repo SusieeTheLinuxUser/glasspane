@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html>
+<html lang="en">
 <head>
 <meta charset="utf-8">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
@@ -62,7 +62,7 @@ window.notes = {
       }
     }
     var saveOk = data.save_ok !== false;
-    hint.textContent = saveOk ? 'saved automatically' : 'not saving (file unreadable)';
+    hint.textContent = saveOk ? 'saved automatically' : 'not saving';
     ta.readOnly = !saveOk;
     document.body.classList.toggle('pinned', !!data.pinned);
     var base = document.body.classList.contains('pinned') ? 0.6 : 0.88;

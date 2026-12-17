@@ -17,6 +17,9 @@ pub struct Notes {
     /// The file exists but couldn't be read (or is over the cap): never save
     /// over it this run.
     read_failed: bool,
+    /// An edit over the cap was dropped: the textarea shows text that will
+    /// never be saved, so the panel must say so.
+    rejected: bool,
     /// (mtime, len) of the file as last seen by us (on load or after a save);
     /// `None` = the file did not exist. Used to notice outside edits.
     stamp: Option<(std::time::SystemTime, u64)>,
@@ -40,19 +43,27 @@ impl Notes {
     pub fn open(path: PathBuf) -> Notes {
         let mut text = String::new();
         let mut read_failed = false;
-        match std::fs::read(&path) {
-            Ok(bytes) => {
-                if bytes.len() as u64 > MAX_NOTES_BYTES {
+        // Bound the read itself: check the size before reading, so a huge
+        // file at the path cannot consume memory on startup.
+        match std::fs::metadata(&path) {
+            Ok(meta) if meta.len() > MAX_NOTES_BYTES => {
+                eprintln!(
+                    "glasspane: notes file {} is over the {} MiB cap; not loading or saving it this run",
+                    path.display(),
+                    MAX_NOTES_BYTES / (1024 * 1024),
+                );
+                read_failed = true;
+            }
+            Ok(_) => match std::fs::read(&path) {
+                Ok(bytes) => text = String::from_utf8_lossy(&bytes).into_owned(),
+                Err(e) => {
                     eprintln!(
-                        "glasspane: notes file {} is over the {} MiB cap; not loading or saving it this run",
-                        path.display(),
-                        MAX_NOTES_BYTES / (1024 * 1024),
+                        "glasspane: could not read notes {}: {e}; not saving this run",
+                        path.display()
                     );
                     read_failed = true;
-                } else {
-                    text = String::from_utf8_lossy(&bytes).into_owned();
                 }
-            }
+            },
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => {
                 eprintln!(
@@ -68,6 +79,7 @@ impl Notes {
             text,
             dirty: false,
             read_failed,
+            rejected: false,
             stamp,
         }
     }
@@ -76,48 +88,65 @@ impl Notes {
         &self.text
     }
 
-    /// Whether the notes can be saved this run (the file loaded fine and is
-    /// under the cap); the panel shows this and goes read-only when false.
+    /// Whether the notes will actually be saved (the file loaded fine, is
+    /// under the cap, and no edit was dropped); the panel shows this and goes
+    /// read-only when false.
     pub fn save_ok(&self) -> bool {
-        !self.read_failed
+        !self.read_failed && !self.rejected
     }
 
     /// Picks up changes made to the file outside the overlay (another editor,
     /// a sync), but only while there are no unsaved edits of our own, which
-    /// a reload would lose.
+    /// a reload would lose. A failed or over-cap outside version disables
+    /// saving rather than getting overwritten.
     pub fn reload_if_clean(&mut self) {
         if self.dirty || self.read_failed {
             return;
         }
-        match std::fs::read(&self.path) {
-            Ok(bytes) => {
-                if bytes.len() as u64 > MAX_NOTES_BYTES {
-                    // An outside edit pushed the file over the cap: stop
-                    // saving rather than overwrite it with our copy.
+        match std::fs::metadata(&self.path) {
+            Ok(meta) if meta.len() > MAX_NOTES_BYTES => {
+                eprintln!(
+                    "glasspane: notes file {} went over the size cap; not saving this run",
+                    self.path.display()
+                );
+                self.read_failed = true;
+            }
+            Ok(_) => match std::fs::read(&self.path) {
+                Ok(bytes) => {
+                    self.text = String::from_utf8_lossy(&bytes).into_owned();
+                    self.stamp = stamp_of(&self.path);
+                }
+                Err(e) => {
                     eprintln!(
-                        "glasspane: notes file {} went over the size cap; not saving this run",
+                        "glasspane: could not reload notes {}: {e}; not saving this run",
                         self.path.display()
                     );
                     self.read_failed = true;
-                    return;
                 }
-                self.text = String::from_utf8_lossy(&bytes).into_owned();
-                self.stamp = stamp_of(&self.path);
-            }
+            },
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 self.text = String::new();
                 self.stamp = None;
             }
-            Err(_) => {}
+            Err(e) => {
+                eprintln!(
+                    "glasspane: could not reload notes {}: {e}; not saving this run",
+                    self.path.display()
+                );
+                self.read_failed = true;
+            }
         }
     }
 
-    /// Replaces the text; marks dirty only when it actually changed.
+    /// Replaces the text; marks dirty only when it actually changed. An edit
+    /// over the cap is rejected (and flagged) rather than silently unsaved.
     pub fn set_text(&mut self, text: String) {
         if text.len() as u64 > MAX_NOTES_BYTES {
             eprintln!("glasspane: notes over the size cap are dropped, not saved");
+            self.rejected = true;
             return;
         }
+        self.rejected = false;
         if text != self.text {
             self.text = text;
             self.dirty = true;
@@ -125,13 +154,28 @@ impl Notes {
     }
 
     /// Persists the notes if anything changed since the last save. A change
-    /// made to the file outside the overlay since we last looked is kept as
-    /// `<file>.bak` first, never silently overwritten.
+    /// made to the file outside the overlay since we last looked must be
+    /// preserved first: the save stops when the backup fails, when the
+    /// outside version is over the cap, or when the file changed again
+    /// between the backup and the write.
     pub fn save_if_dirty(&mut self) {
         if !self.dirty || self.read_failed {
             return;
         }
-        if stamp_of(&self.path) != self.stamp {
+        let current = stamp_of(&self.path);
+        if current != self.stamp {
+            // Enforce the cap against the version we are about to replace,
+            // not just the one loaded at startup.
+            if let Some((_, len)) = current
+                && len > MAX_NOTES_BYTES
+            {
+                eprintln!(
+                    "glasspane: notes file {} is over the size cap; not overwriting it this run",
+                    self.path.display()
+                );
+                self.read_failed = true;
+                return;
+            }
             let mut bak = self.path.as_os_str().to_owned();
             bak.push(".bak");
             match std::fs::copy(&self.path, &bak) {
@@ -139,10 +183,25 @@ impl Notes {
                     "glasspane: notes file changed outside the overlay; kept that version as {}",
                     bak.display()
                 ),
+                // Nothing there to preserve: a plain save.
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                // Preservation is a precondition for replacing an external
+                // version: if the backup fails, keep our edit in memory and
+                // do not overwrite the file.
                 Err(e) => {
-                    eprintln!("glasspane: could not back up the outside-changed notes file: {e}")
+                    eprintln!(
+                        "glasspane: could not back up the outside-changed notes file ({e}); not saving this run"
+                    );
+                    return;
                 }
+            }
+            // Changed again between the backup and now: abort this round
+            // and keep the dirty edit for the next save.
+            if stamp_of(&self.path) != current {
+                eprintln!(
+                    "glasspane: notes file changed again during the save; retrying next round"
+                );
+                return;
             }
         }
         match crate::history::atomic_write(&self.path, self.text.as_bytes()) {
@@ -150,7 +209,30 @@ impl Notes {
                 self.dirty = false;
                 self.stamp = stamp_of(&self.path);
             }
-            Err(e) => eprintln!("glasspane: could not save notes: {e}"),
+            Err(e) => {
+                // The rename can have succeeded even when a later step
+                // (directory fsync) failed: if the live file already holds
+                // our text, the save did land and must not be retried as
+                // an "external edit".
+                if self.live_file_is_ours() {
+                    self.dirty = false;
+                    self.stamp = stamp_of(&self.path);
+                } else {
+                    eprintln!("glasspane: could not save notes: {e}");
+                }
+            }
+        }
+    }
+
+    /// Whether the file at the path currently holds exactly our text (bounded
+    /// read: an over-cap file is never read here).
+    fn live_file_is_ours(&self) -> bool {
+        match std::fs::metadata(&self.path) {
+            Ok(meta) if meta.len() > MAX_NOTES_BYTES => false,
+            Ok(meta) if meta.len() as usize == self.text.len() => {
+                std::fs::read(&self.path).is_ok_and(|b| b == self.text.as_bytes())
+            }
+            _ => false,
         }
     }
 }
@@ -249,12 +331,71 @@ mod tests {
     }
 
     #[test]
-    fn oversized_incoming_text_is_dropped() {
+    fn oversized_incoming_text_is_dropped_and_flagged() {
         let dir = temp_dir("notes-drop-big");
         let mut n = Notes::open(dir.join("notes.txt"));
         n.set_text("keep me".to_string());
+        assert!(n.save_ok());
         n.set_text("y".repeat(MAX_NOTES_BYTES as usize + 1));
         assert_eq!(n.text(), "keep me", "over-cap text is rejected, not stored");
+        assert!(!n.save_ok(), "a dropped edit is surfaced as not-saved");
+        n.set_text("fine".to_string());
+        assert!(n.save_ok(), "an accepted edit clears the flag");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_stops_when_the_outside_backup_fails() {
+        let dir = temp_dir("notes-bak-fails");
+        let path = dir.join("notes.txt");
+        std::fs::write(&path, "original").unwrap();
+        let mut n = Notes::open(path.clone());
+        n.set_text("from the panel".to_string());
+        std::fs::write(&path, "edited outside").unwrap();
+        // The backup target is a directory: the backup fails.
+        std::fs::create_dir(dir.join("notes.txt.bak")).unwrap();
+        n.save_if_dirty();
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "edited outside",
+            "the external version is not overwritten when it could not be preserved"
+        );
+        assert!(n.dirty, "the edit stays in memory for a later save");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_does_not_replace_an_oversized_outside_version() {
+        let dir = temp_dir("notes-outside-big");
+        let path = dir.join("notes.txt");
+        std::fs::write(&path, "original").unwrap();
+        let mut n = Notes::open(path.clone());
+        n.set_text("from the panel".to_string());
+        let big = vec![b'x'; MAX_NOTES_BYTES as usize + 1];
+        std::fs::write(&path, &big).unwrap();
+        n.save_if_dirty();
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().len(),
+            big.len() as u64,
+            "the over-cap outside version is not overwritten"
+        );
+        assert!(!n.save_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reload_failure_disables_saving() {
+        let dir = temp_dir("notes-reload-fail");
+        let path = dir.join("notes.txt");
+        std::fs::write(&path, "v1").unwrap();
+        let mut n = Notes::open(path.clone());
+        assert!(n.save_ok());
+        // Swap the file for a directory mid-run: metadata works, the read
+        // fails with a non-NotFound error.
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        n.reload_if_clean();
+        assert!(!n.save_ok(), "a failed clean reload disables saving");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
