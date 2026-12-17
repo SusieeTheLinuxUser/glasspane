@@ -14,8 +14,18 @@ pub struct Notes {
     path: PathBuf,
     text: String,
     dirty: bool,
-    /// The file exists but couldn't be read: never save over it this run.
+    /// The file exists but couldn't be read (or is over the cap): never save
+    /// over it this run.
     read_failed: bool,
+    /// (mtime, len) of the file as last seen by us (on load or after a save);
+    /// `None` = the file did not exist. Used to notice outside edits.
+    stamp: Option<(std::time::SystemTime, u64)>,
+}
+
+/// The file's (mtime, len), or `None` when it does not exist.
+fn stamp_of(path: &std::path::Path) -> Option<(std::time::SystemTime, u64)> {
+    let meta = std::fs::metadata(path).ok()?;
+    Some((meta.modified().ok()?, meta.len()))
 }
 
 impl Notes {
@@ -52,16 +62,54 @@ impl Notes {
                 read_failed = true;
             }
         }
+        let stamp = if read_failed { None } else { stamp_of(&path) };
         Notes {
             path,
             text,
             dirty: false,
             read_failed,
+            stamp,
         }
     }
 
     pub fn text(&self) -> &str {
         &self.text
+    }
+
+    /// Whether the notes can be saved this run (the file loaded fine and is
+    /// under the cap); the panel shows this and goes read-only when false.
+    pub fn save_ok(&self) -> bool {
+        !self.read_failed
+    }
+
+    /// Picks up changes made to the file outside the overlay (another editor,
+    /// a sync), but only while there are no unsaved edits of our own, which
+    /// a reload would lose.
+    pub fn reload_if_clean(&mut self) {
+        if self.dirty || self.read_failed {
+            return;
+        }
+        match std::fs::read(&self.path) {
+            Ok(bytes) => {
+                if bytes.len() as u64 > MAX_NOTES_BYTES {
+                    // An outside edit pushed the file over the cap: stop
+                    // saving rather than overwrite it with our copy.
+                    eprintln!(
+                        "glasspane: notes file {} went over the size cap; not saving this run",
+                        self.path.display()
+                    );
+                    self.read_failed = true;
+                    return;
+                }
+                self.text = String::from_utf8_lossy(&bytes).into_owned();
+                self.stamp = stamp_of(&self.path);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                self.text = String::new();
+                self.stamp = None;
+            }
+            Err(_) => {}
+        }
     }
 
     /// Replaces the text; marks dirty only when it actually changed.
@@ -76,13 +124,32 @@ impl Notes {
         }
     }
 
-    /// Persists the notes if anything changed since the last save.
+    /// Persists the notes if anything changed since the last save. A change
+    /// made to the file outside the overlay since we last looked is kept as
+    /// `<file>.bak` first, never silently overwritten.
     pub fn save_if_dirty(&mut self) {
         if !self.dirty || self.read_failed {
             return;
         }
+        if stamp_of(&self.path) != self.stamp {
+            let mut bak = self.path.as_os_str().to_owned();
+            bak.push(".bak");
+            match std::fs::copy(&self.path, &bak) {
+                Ok(_) => eprintln!(
+                    "glasspane: notes file changed outside the overlay; kept that version as {}",
+                    bak.display()
+                ),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    eprintln!("glasspane: could not back up the outside-changed notes file: {e}")
+                }
+            }
+        }
         match crate::history::atomic_write(&self.path, self.text.as_bytes()) {
-            Ok(()) => self.dirty = false,
+            Ok(()) => {
+                self.dirty = false;
+                self.stamp = stamp_of(&self.path);
+            }
             Err(e) => eprintln!("glasspane: could not save notes: {e}"),
         }
     }
@@ -216,6 +283,86 @@ mod tests {
                 std::fs::metadata(&target).unwrap().permissions().mode() & 0o777,
                 0o600,
                 "the mode is kept"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_keeps_an_outside_changed_version_as_bak() {
+        let dir = temp_dir("notes-outside");
+        let path = dir.join("notes.txt");
+        std::fs::write(&path, "original").unwrap();
+        let mut n = Notes::open(path.clone());
+        n.set_text("from the panel".to_string());
+        // Someone edits the file in another program before our save.
+        std::fs::write(&path, "edited outside").unwrap();
+        n.save_if_dirty();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "from the panel");
+        let bak = dir.join("notes.txt.bak");
+        assert_eq!(
+            std::fs::read_to_string(&bak).unwrap(),
+            "edited outside",
+            "the outside version is kept as a backup"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_without_outside_changes_writes_no_bak() {
+        let dir = temp_dir("notes-no-bak");
+        let path = dir.join("notes.txt");
+        let mut n = Notes::open(path.clone());
+        n.set_text("x".to_string());
+        n.save_if_dirty();
+        assert!(!dir.join("notes.txt.bak").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reload_if_clean_picks_up_outside_edits_only_without_unsaved_edits() {
+        let dir = temp_dir("notes-reload");
+        let path = dir.join("notes.txt");
+        std::fs::write(&path, "v1").unwrap();
+        let mut n = Notes::open(path.clone());
+        std::fs::write(&path, "v2 outside").unwrap();
+        n.reload_if_clean();
+        assert_eq!(n.text(), "v2 outside", "clean store reloads outside edits");
+        n.set_text("mine".to_string());
+        std::fs::write(&path, "v3 outside").unwrap();
+        n.reload_if_clean();
+        assert_eq!(n.text(), "mine", "unsaved edits are not lost to a reload");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_ok_is_false_when_the_file_could_not_be_loaded() {
+        let dir = temp_dir("notes-save-ok");
+        let path = dir.join("notes.txt");
+        std::fs::write(&path, vec![b'x'; MAX_NOTES_BYTES as usize + 1]).unwrap();
+        let n = Notes::open(path);
+        assert!(!n.save_ok());
+        let mut n = Notes::open(dir.join("missing.txt"));
+        assert!(n.save_ok());
+        n.set_text("hi".to_string());
+        assert!(n.save_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn new_file_is_created_with_mode_0600() {
+        let dir = temp_dir("notes-mode");
+        let path = dir.join("notes.txt");
+        let mut n = Notes::open(path.clone());
+        n.set_text("private".to_string());
+        n.save_if_dirty();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                0o600,
+                "a new notes file is private"
             );
         }
         let _ = std::fs::remove_dir_all(&dir);

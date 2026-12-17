@@ -352,11 +352,16 @@ pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         let mut tmp_name = base.clone();
         tmp_name.push(format!(".{}.{attempt}.tmp", std::process::id()));
         let candidate = path.with_file_name(&tmp_name);
-        match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&candidate)
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        // A new file is private (0600); an existing file's mode is copied
+        // over it below, so user choices stay.
+        #[cfg(unix)]
         {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        match opts.open(&candidate) {
             Ok(file) => {
                 created = Some((candidate, file));
                 break;

@@ -340,6 +340,7 @@ impl Overlay {
             text: self.notes_store.borrow().text().to_string(),
             opacity: self.opacity,
             pinned: self.pinned_hud(),
+            save_ok: self.notes_store.borrow().save_ok(),
         };
         let script = web::notes_update_script(&data);
         if self.notes_last.borrow().as_deref() == Some(script.as_str()) {
@@ -759,7 +760,10 @@ fn build(app: &gtk::Application) {
         .connect_load_failed(move |_, _, uri, err| {
             eprintln!("glasspane: notes panel failed, hiding it: {uri}: {err}");
             o.notes_failed.set(true);
+            // Release the keyboard/mouse the notes toggle had grabbed.
+            o.notes.set(false);
             o.notes_view.set_visible(false);
+            o.apply();
             true
         });
     let o = overlay.clone();
@@ -770,7 +774,9 @@ fn build(app: &gtk::Application) {
                 "glasspane: notes panel failed, hiding it: web process terminated ({reason:?})"
             );
             o.notes_failed.set(true);
+            o.notes.set(false);
             o.notes_view.set_visible(false);
+            o.apply();
         });
     // The notes page posts its edits through the script message handler (see
     // web::new_notes_view); store them, and they are saved every 30 s, when the
@@ -894,12 +900,36 @@ fn bind_shortcuts(app: &gtk::Application, o: Rc<Overlay>, failed: Rc<Cell<bool>>
                 o.apply();
             }
             NOTES_SHORTCUT_ID => {
-                o.notes.set(!o.notes.get());
-                // Closing the panel saves the notes right away.
-                if !o.notes.get() {
+                // A notes page that failed for good stays off: showing it
+                // would dim the screen and grab the keyboard with nothing there.
+                if o.notes_failed.get() {
+                    eprintln!("glasspane: the notes panel is unavailable this run");
+                    return;
+                }
+                let turning_on = !o.notes.get();
+                o.notes.set(turning_on);
+                if turning_on {
+                    // Pick up edits made to notes.txt outside the overlay,
+                    // as long as we have no unsaved edits of our own.
+                    o.notes_store.borrow_mut().reload_if_clean();
+                } else {
+                    // Closing the panel saves the notes right away.
                     o.notes_store.borrow_mut().save_if_dirty();
                 }
                 o.apply();
+                // Focus the textarea so typing works without clicking first.
+                // Runs after the payload push above (evaluate_javascript
+                // calls run in order), so the pushed text is in place.
+                if turning_on && o.notes_ready.get() && !o.notes_failed.get() {
+                    o.notes_view.grab_focus();
+                    o.notes_view.evaluate_javascript(
+                        web::NOTES_FOCUS_SCRIPT,
+                        None,
+                        None,
+                        None::<&gtk::gio::Cancellable>,
+                        |_| {},
+                    );
+                }
             }
             _ => {}
         };

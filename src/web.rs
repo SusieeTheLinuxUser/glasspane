@@ -208,6 +208,9 @@ pub struct NotesData {
     /// HUD opacity from config; the page scales its box background alpha.
     pub opacity: f64,
     pub pinned: bool,
+    /// false when the notes file could not be loaded this run: the page
+    /// shows "not saving" and makes the textarea read-only.
+    pub save_ok: bool,
 }
 
 /// JS snippet that pushes `data` into `window.notes.update` on the notes page.
@@ -217,6 +220,10 @@ pub fn notes_update_script(data: &NotesData) -> String {
         serde_json::to_string(data).expect("NotesData serializes")
     )
 }
+
+/// JS snippet that focuses the notes textarea. Run after a payload push, so
+/// the pushed text is in place first (update() skips a focused textarea).
+pub const NOTES_FOCUS_SCRIPT: &str = "window.notes && window.notes.focus && window.notes.focus();";
 
 /// Name of the script message handler the notes page posts edits to
 /// (`window.webkit.messageHandlers.notes.postMessage(text)` from Rust's side:
@@ -691,6 +698,7 @@ mod tests {
             text: "rush B </script> \"quoted\" \\ back\nline2".to_string(),
             opacity: 0.8,
             pinned: true,
+            save_ok: true,
         };
         let script = notes_update_script(&data);
         let json = script
@@ -701,6 +709,7 @@ mod tests {
         assert_eq!(back["text"], "rush B </script> \"quoted\" \\ back\nline2");
         assert_eq!(back["opacity"], 0.8);
         assert_eq!(back["pinned"], true);
+        assert_eq!(back["save_ok"], true);
     }
 
     #[test]
@@ -719,5 +728,8 @@ mod tests {
         assert!(html.contains("data.opacity"));
         // The page must not overwrite the textarea while the user types in it.
         assert!(html.contains("activeElement"));
+        // The save state drives the hint and the read-only flag.
+        assert!(html.contains("data.save_ok"));
+        assert!(html.contains("readOnly"));
     }
 }
