@@ -1,0 +1,86 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
+<title>Glasspane notes panel</title>
+<style>
+html, body { background: transparent; margin: 0; height: 100%; overflow: hidden; }
+body { font-family: system-ui, sans-serif; }
+#box {
+  box-sizing: border-box;
+  width: 340px;
+  /* Center the 340px box in the view's full width, under the 440px info box. */
+  margin: 0 auto;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  background: rgba(20, 20, 28, 0.88);
+  color: #f2f2f7;
+  border-radius: 12px;
+  padding: 10px 14px;
+}
+body.pinned #box { background: rgba(20, 20, 28, 0.6); }
+#head { display: flex; justify-content: space-between; gap: 12px; font-weight: bold; font-size: 14px; line-height: 18px; }
+#hint { font-weight: normal; opacity: 0.75; font-size: 12px; line-height: 18px; }
+#notes-text {
+  margin-top: 4px;
+  flex: 1;
+  min-height: 0;
+  box-sizing: border-box;
+  width: 100%;
+  resize: none;
+  border: none;
+  outline: none;
+  background: transparent;
+  color: inherit;
+  font-family: inherit;
+  font-size: 13px;
+  line-height: 18px;
+}
+</style>
+</head>
+<body>
+<div id="box">
+  <div id="head"><span>Notes</span><span id="hint">saved automatically</span></div>
+  <textarea id="notes-text" spellcheck="false"></textarea>
+</div>
+<script>
+window.notes = {
+  update: function (data) {
+    var op = (typeof data.opacity === 'number' && isFinite(data.opacity)) ? data.opacity : 1;
+    var box = document.getElementById('box');
+    var ta = document.getElementById('notes-text');
+    // Never overwrite the textarea while the user is typing in it: the text
+    // they see is newer than anything pushed here (their own edits come back
+    // through the message handler and become the pushed text anyway).
+    if (document.activeElement !== ta) {
+      var text = String(data.text || '');
+      if (ta.value !== text) {
+        ta.value = text;
+      }
+    }
+    document.body.classList.toggle('pinned', !!data.pinned);
+    var base = document.body.classList.contains('pinned') ? 0.6 : 0.88;
+    box.style.background = 'rgba(20, 20, 28, ' + (base * op) + ')';
+  }
+};
+// Edits go to Rust (which saves them) through the script message handler,
+// debounced so typing does not send a message per keystroke.
+var ta = document.getElementById('notes-text');
+var timer = null;
+ta.addEventListener('input', function () {
+  if (timer !== null) {
+    clearTimeout(timer);
+  }
+  timer = setTimeout(function () {
+    timer = null;
+    if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.notes) {
+      window.webkit.messageHandlers.notes.postMessage(ta.value);
+    }
+  }, 400);
+});
+window.notes.update({ text: '', opacity: 1, pinned: false });
+</script>
+</body>
+</html>

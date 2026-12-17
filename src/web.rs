@@ -199,6 +199,43 @@ pub fn new_stats_view() -> webkit6::WebView {
     )
 }
 
+/// One refresh of the notes panel, serialized to the notes page as JSON.
+#[derive(serde::Serialize)]
+pub struct NotesData {
+    /// The full notes text; the page only writes it into the textarea while
+    /// the user is not typing in it.
+    pub text: String,
+    /// HUD opacity from config; the page scales its box background alpha.
+    pub opacity: f64,
+    pub pinned: bool,
+}
+
+/// JS snippet that pushes `data` into `window.notes.update` on the notes page.
+pub fn notes_update_script(data: &NotesData) -> String {
+    format!(
+        "window.notes && window.notes.update({});",
+        serde_json::to_string(data).expect("NotesData serializes")
+    )
+}
+
+/// Name of the script message handler the notes page posts edits to
+/// (`window.webkit.messageHandlers.notes.postMessage(text)` from Rust's side:
+/// `UserContentManager::connect_script_message_received`).
+pub const NOTES_MESSAGE_HANDLER: &str = "notes";
+
+/// The notes panel (data/notes.html): an editable text area under the stats
+/// panel, fixed size. The page reports edits through the `notes` script
+/// message handler, registered here before the page loads.
+pub fn new_notes_view() -> webkit6::WebView {
+    let view = new_view(include_str!("../data/notes.html"), 340, 220);
+    if let Some(ucm) = view.user_content_manager()
+        && !ucm.register_script_message_handler(NOTES_MESSAGE_HANDLER, None)
+    {
+        eprintln!("glasspane: could not register the notes script message handler");
+    }
+    view
+}
+
 /// Height of the stats view for a payload, matching data/stats.html's CSS
 /// (sections render as Play time, then System, then Recent sessions):
 /// 20 px padding + 18 px header + 4 px list margin, then 20 px per section
@@ -646,5 +683,41 @@ mod tests {
             .find("section('Recent sessions')")
             .expect("recent section");
         assert!(system < recent, "system section renders first");
+    }
+
+    #[test]
+    fn notes_update_script_pushes_text_and_escapes() {
+        let data = NotesData {
+            text: "rush B </script> \"quoted\" \\ back\nline2".to_string(),
+            opacity: 0.8,
+            pinned: true,
+        };
+        let script = notes_update_script(&data);
+        let json = script
+            .strip_prefix("window.notes && window.notes.update(")
+            .and_then(|s| s.strip_suffix(");"))
+            .expect("script wrapper");
+        let back: serde_json::Value = serde_json::from_str(json).expect("valid JSON");
+        assert_eq!(back["text"], "rush B </script> \"quoted\" \\ back\nline2");
+        assert_eq!(back["opacity"], 0.8);
+        assert_eq!(back["pinned"], true);
+    }
+
+    #[test]
+    fn notes_html_is_self_contained() {
+        let html = include_str!("../data/notes.html");
+        assert!(html.contains(
+            "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'\">"
+        ));
+        assert!(html.contains("<textarea"));
+        assert!(!html.contains("http://"));
+        assert!(!html.contains("https://"));
+        assert!(!html.contains("innerHTML"));
+        // Edits go back to Rust through the script message handler, and the
+        // box background alpha scales with the pushed opacity.
+        assert!(html.contains("messageHandlers.notes"));
+        assert!(html.contains("data.opacity"));
+        // The page must not overwrite the textarea while the user types in it.
+        assert!(html.contains("activeElement"));
     }
 }
