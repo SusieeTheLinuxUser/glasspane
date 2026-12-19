@@ -912,6 +912,21 @@ fn bind_shortcuts(app: &gtk::Application, o: Rc<Overlay>, failed: Rc<Cell<bool>>
                     // Pick up edits made to notes.txt outside the overlay,
                     // as long as we have no unsaved edits of our own.
                     o.notes_store.borrow_mut().reload_if_clean();
+                    // The textarea is still focused from the last time the
+                    // panel was open, so update() would skip the reloaded
+                    // text and the next keystroke would post the old text
+                    // back over the outside edit. Blur it and force one
+                    // push, so the panel always opens on the stored text.
+                    if o.notes_ready.get() && !o.notes_failed.get() {
+                        o.notes_view.evaluate_javascript(
+                            web::NOTES_BLUR_SCRIPT,
+                            None,
+                            None,
+                            None::<&gtk::gio::Cancellable>,
+                            |_| {},
+                        );
+                        o.notes_last.replace(None);
+                    }
                 } else {
                     // Closing the panel saves the notes right away.
                     o.notes_store.borrow_mut().save_if_dirty();
