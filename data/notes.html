@@ -71,6 +71,12 @@ window.notes = {
   // Called by Rust when the panel opens, after the first payload push.
   focus: function () {
     ta.focus();
+  },
+  // Called by Rust when the panel opens, before the payload push. Hiding the
+  // view does not blur the textarea, so without this update() would still
+  // see it as focused and keep showing text that is older than the file.
+  blur: function () {
+    ta.blur();
   }
 };
 // Edits go to Rust (which saves them) through the script message handler,

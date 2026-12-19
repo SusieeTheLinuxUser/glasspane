@@ -225,6 +225,11 @@ pub fn notes_update_script(data: &NotesData) -> String {
 /// the pushed text is in place first (update() skips a focused textarea).
 pub const NOTES_FOCUS_SCRIPT: &str = "window.notes && window.notes.focus && window.notes.focus();";
 
+/// JS snippet that blurs the notes textarea. Run when the panel opens, before
+/// the payload push: the textarea stays focused while the view is hidden, and
+/// update() would then skip it and keep showing pre-reload text.
+pub const NOTES_BLUR_SCRIPT: &str = "window.notes && window.notes.blur && window.notes.blur();";
+
 /// Name of the script message handler the notes page posts edits to
 /// (`window.webkit.messageHandlers.notes.postMessage(text)` from Rust's side:
 /// `UserContentManager::connect_script_message_received`).
@@ -731,5 +736,15 @@ mod tests {
         // The save state drives the hint and the read-only flag.
         assert!(html.contains("data.save_ok"));
         assert!(html.contains("readOnly"));
+    }
+
+    #[test]
+    fn notes_page_defines_the_blur_rust_calls_on_open() {
+        // Reopening the panel blurs the textarea before the push; a page
+        // without blur() would keep the stale focused text (the script's
+        // `&&` guard would turn the call into a silent no-op).
+        let html = include_str!("../data/notes.html");
+        assert!(NOTES_BLUR_SCRIPT.contains("window.notes.blur()"));
+        assert!(html.contains("blur: function () {\n    ta.blur();"));
     }
 }
