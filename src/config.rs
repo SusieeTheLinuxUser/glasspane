@@ -176,17 +176,15 @@ fn parse_opacity(value: &str) -> Option<f64> {
 /// Writes `pinned` to `path`, creating the parent dir; existing keys are kept.
 pub fn save_pinned_to(path: &Path, pinned: bool) -> Result<(), std::io::Error> {
     // A symlinked config (dotfiles) is written through to its target, so the
-    // atomic rename does not replace the link with a plain file. A dangling
-    // link cannot be canonicalized, so follow it one level by hand.
-    // ponytail: one level only; a chain of dangling links is replaced.
-    let resolved = std::fs::canonicalize(path).ok().or_else(|| {
-        let target = std::fs::read_link(path).ok()?;
-        Some(
-            path.parent()
-                .map_or(target.clone(), |dir| dir.join(&target)),
-        )
-    });
-    let path = resolved.as_deref().unwrap_or(path);
+    // rename does not replace the link with a plain file. Follow the whole
+    // link chain (dangling chains included) like the history save does; a
+    // chain that loops or runs too deep is refused, never replaced.
+    let Some(resolved) = crate::history::resolve_links(path) else {
+        return Err(std::io::Error::other(
+            "glasspane: config path is a symlink chain that loops or is too deep",
+        ));
+    };
+    let path = resolved.as_path();
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
@@ -280,6 +278,42 @@ mod tests {
         save_pinned_to(&link, true).unwrap();
         assert!(std::fs::symlink_metadata(&link).unwrap().is_symlink());
         assert!(load_pinned_from(&target));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn save_follows_a_dangling_link_chain_to_the_final_target() {
+        let dir = temp_dir("dangling-chain");
+        // config.ini -> bridge.ini -> dotfiles/config.ini (missing): the save
+        // must land on the final target and leave BOTH links as links; an
+        // intermediate link must never be replaced by a plain file.
+        let final_target = dir.join("dotfiles").join("config.ini");
+        let bridge = dir.join("bridge.ini");
+        let link = dir.join("config.ini");
+        std::os::unix::fs::symlink(&final_target, &bridge).unwrap();
+        std::os::unix::fs::symlink(&bridge, &link).unwrap();
+        save_pinned_to(&link, true).unwrap();
+        assert!(std::fs::symlink_metadata(&link).unwrap().is_symlink());
+        assert!(
+            std::fs::symlink_metadata(&bridge).unwrap().is_symlink(),
+            "the intermediate link must stay a link"
+        );
+        assert!(load_pinned_from(&final_target));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn save_refuses_a_symlink_loop_and_keeps_the_link() {
+        let dir = temp_dir("loop");
+        let link = dir.join("config.ini");
+        std::os::unix::fs::symlink(&link, &link).unwrap();
+        assert!(save_pinned_to(&link, true).is_err());
+        assert!(
+            std::fs::symlink_metadata(&link).unwrap().is_symlink(),
+            "a looping chain must be refused, not replaced"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

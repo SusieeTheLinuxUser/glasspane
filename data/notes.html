@@ -63,7 +63,11 @@ window.notes = {
     }
     var saveOk = data.save_ok !== false;
     hint.textContent = saveOk ? 'saved automatically' : 'not saving';
-    ta.readOnly = !saveOk;
+    // Read-only only when the file itself could not be loaded (nothing may
+    // be saved over it). A dropped over-cap edit only shows the hint: the
+    // textarea must stay editable, or the user could never delete the paste
+    // back under the cap and the flag could never clear again.
+    ta.readOnly = data.read_only === true;
     document.body.classList.toggle('pinned', !!data.pinned);
     var base = document.body.classList.contains('pinned') ? 0.6 : 0.88;
     box.style.background = 'rgba(20, 20, 28, ' + (base * op) + ')';
@@ -86,7 +90,7 @@ ta.addEventListener('input', function () {
     window.webkit.messageHandlers.notes.postMessage(ta.value);
   }
 });
-window.notes.update({ text: '', opacity: 1, pinned: false, save_ok: true });
+window.notes.update({ text: '', opacity: 1, pinned: false, save_ok: true, read_only: false });
 </script>
 </body>
 </html>

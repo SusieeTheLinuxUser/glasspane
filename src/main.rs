@@ -341,6 +341,7 @@ impl Overlay {
             opacity: self.opacity,
             pinned: self.pinned_hud(),
             save_ok: self.notes_store.borrow().save_ok(),
+            read_only: self.notes_store.borrow().read_only(),
         };
         let script = web::notes_update_script(&data);
         if self.notes_last.borrow().as_deref() == Some(script.as_str()) {
@@ -760,10 +761,14 @@ fn build(app: &gtk::Application) {
         .connect_load_failed(move |_, _, uri, err| {
             eprintln!("glasspane: notes panel failed, hiding it: {uri}: {err}");
             o.notes_failed.set(true);
-            // Release the keyboard/mouse the notes toggle had grabbed.
+            // Release the keyboard/mouse the notes toggle had grabbed FIRST,
+            // so a slow or stalled notes filesystem cannot keep input grabbed
+            // (apply() drops the keyboard grab and the input region), then
+            // save what the user typed so far (the page can no longer post).
             o.notes.set(false);
             o.notes_view.set_visible(false);
             o.apply();
+            o.notes_store.borrow_mut().save_if_dirty();
             true
         });
     let o = overlay.clone();
@@ -777,6 +782,7 @@ fn build(app: &gtk::Application) {
             o.notes.set(false);
             o.notes_view.set_visible(false);
             o.apply();
+            o.notes_store.borrow_mut().save_if_dirty();
         });
     // The notes page posts its edits through the script message handler (see
     // web::new_notes_view); store them, and they are saved every 30 s, when the
