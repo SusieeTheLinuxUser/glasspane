@@ -208,9 +208,13 @@ pub struct NotesData {
     /// HUD opacity from config; the page scales its box background alpha.
     pub opacity: f64,
     pub pinned: bool,
-    /// false when the notes file could not be loaded this run: the page
-    /// shows "not saving" and makes the textarea read-only.
+    /// false when the notes file could not be loaded this run or an edit
+    /// was dropped: the page shows the "not saving" hint. A hint only —
+    /// the textarea stays editable so a dropped over-cap edit can be fixed.
     pub save_ok: bool,
+    /// true when the notes file could not be loaded this run: the page
+    /// makes the textarea read-only (nothing may be saved over that file).
+    pub read_only: bool,
 }
 
 /// JS snippet that pushes `data` into `window.notes.update` on the notes page.
@@ -704,6 +708,7 @@ mod tests {
             opacity: 0.8,
             pinned: true,
             save_ok: true,
+            read_only: false,
         };
         let script = notes_update_script(&data);
         let json = script
@@ -715,6 +720,7 @@ mod tests {
         assert_eq!(back["opacity"], 0.8);
         assert_eq!(back["pinned"], true);
         assert_eq!(back["save_ok"], true);
+        assert_eq!(back["read_only"], false);
     }
 
     #[test]
@@ -733,8 +739,11 @@ mod tests {
         assert!(html.contains("data.opacity"));
         // The page must not overwrite the textarea while the user types in it.
         assert!(html.contains("activeElement"));
-        // The save state drives the hint and the read-only flag.
+        // The save state drives the hint, and only an unloadable file
+        // (read_only) makes the textarea read-only — a dropped over-cap
+        // edit must not, or the panel could never be edited again.
         assert!(html.contains("data.save_ok"));
+        assert!(html.contains("data.read_only"));
         assert!(html.contains("readOnly"));
     }
 

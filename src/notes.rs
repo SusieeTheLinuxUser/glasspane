@@ -89,10 +89,21 @@ impl Notes {
     }
 
     /// Whether the notes will actually be saved (the file loaded fine, is
-    /// under the cap, and no edit was dropped); the panel shows this and goes
-    /// read-only when false.
+    /// under the cap, and no edit was dropped); the panel shows this as the
+    /// "not saving" hint when false. This is a hint only: the textarea stays
+    /// editable, so the user can delete a dropped over-cap edit back under
+    /// the cap and have it accepted.
     pub fn save_ok(&self) -> bool {
         !self.read_failed && !self.rejected
+    }
+
+    /// Whether the textarea must be read-only: the file could not be loaded
+    /// this run, so nothing may be saved over it. A dropped over-cap edit
+    /// does NOT set this — it only affects the hint, or the panel would be
+    /// stuck read-only for the rest of the run (a read-only textarea emits
+    /// no input events, so no later edit could clear the dropped-edit flag).
+    pub fn read_only(&self) -> bool {
+        self.read_failed
     }
 
     /// Picks up changes made to the file outside the overlay (another editor,
@@ -115,6 +126,9 @@ impl Notes {
                 Ok(bytes) => {
                     self.text = String::from_utf8_lossy(&bytes).into_owned();
                     self.stamp = stamp_of(&self.path);
+                    // The store now matches the file again, so a dropped
+                    // over-cap edit from before no longer applies.
+                    self.rejected = false;
                 }
                 Err(e) => {
                     eprintln!(
@@ -127,6 +141,7 @@ impl Notes {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 self.text = String::new();
                 self.stamp = None;
+                self.rejected = false;
             }
             Err(e) => {
                 eprintln!(
@@ -341,6 +356,56 @@ mod tests {
         assert!(!n.save_ok(), "a dropped edit is surfaced as not-saved");
         n.set_text("fine".to_string());
         assert!(n.save_ok(), "an accepted edit clears the flag");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dropped_edit_does_not_make_the_store_read_only() {
+        let dir = temp_dir("notes-readonly");
+        let path = dir.join("notes.txt");
+        std::fs::write(&path, "good").unwrap();
+        let mut n = Notes::open(path.clone());
+        // A dropped over-cap edit only affects the hint, not editability:
+        // read_only stays false so the user can delete the paste back under
+        // the cap (a read-only textarea emits no input events, so nothing
+        // could ever clear the flag again).
+        n.set_text("y".repeat(MAX_NOTES_BYTES as usize + 1));
+        assert!(!n.save_ok(), "the dropped edit shows as not-saved");
+        assert!(!n.read_only(), "but the textarea stays editable");
+        // Deleting back under the cap is accepted and clears the flag.
+        n.set_text("good again".to_string());
+        assert!(n.save_ok());
+        assert!(!n.read_only());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_only_only_when_the_file_could_not_be_loaded() {
+        let dir = temp_dir("notes-readonly-failed");
+        let path = dir.join("notes.txt");
+        std::fs::write(&path, vec![b'x'; MAX_NOTES_BYTES as usize + 1]).unwrap();
+        let n = Notes::open(path);
+        assert!(n.read_only(), "an unloadable file is read-only");
+        assert!(!n.save_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn clean_reload_clears_a_dropped_edit_flag() {
+        let dir = temp_dir("notes-reload-clears-rejected");
+        let path = dir.join("notes.txt");
+        std::fs::write(&path, "v1").unwrap();
+        let mut n = Notes::open(path.clone());
+        n.set_text("y".repeat(MAX_NOTES_BYTES as usize + 1));
+        assert!(!n.save_ok());
+        // The file changes outside; reopening the panel reloads it while
+        // clean, and the store matches the file again, so the dropped edit
+        // no longer counts as unsaved.
+        std::fs::write(&path, "v2 outside").unwrap();
+        n.reload_if_clean();
+        assert_eq!(n.text(), "v2 outside");
+        assert!(n.save_ok(), "a clean reload clears the dropped-edit flag");
+        assert!(!n.read_only());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

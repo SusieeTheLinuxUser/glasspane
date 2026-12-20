@@ -405,8 +405,8 @@ pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 /// kernel resolves up to 40 links and fails with ELOOP on the 41st, so the
 /// loop follows 40 links and then checks the result once more; a longer or
 /// looping chain yields `None` so the caller can refuse instead of replacing
-/// an intermediate link.
-fn resolve_links(path: &Path) -> Option<PathBuf> {
+/// an intermediate link. Shared with the config save.
+pub(crate) fn resolve_links(path: &Path) -> Option<PathBuf> {
     const MAX_LINKS: usize = 40;
     let mut current = path.to_path_buf();
     for _ in 0..=MAX_LINKS {
