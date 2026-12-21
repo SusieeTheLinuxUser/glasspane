@@ -204,7 +204,10 @@ impl History {
             // terminal closed), which would skip the notes save that follows
             // in the shutdown handler.
             Err(e) => {
-                let _ = writeln!(std::io::stderr(), "glasspane: could not save play history: {e}");
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "glasspane: could not save play history: {e}"
+                );
             }
         }
     }
