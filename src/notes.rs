@@ -20,6 +20,10 @@ pub struct Notes {
     /// An edit over the cap was dropped: the textarea shows text that will
     /// never be saved, so the panel must say so.
     rejected: bool,
+    /// The last save attempt failed (disk full, no write permission, the
+    /// outside version could not be backed up): the edits are only in
+    /// memory, so the panel must not claim "saved automatically".
+    save_failed: bool,
     /// (mtime, len) of the file as last seen by us (on load or after a save);
     /// `None` = the file did not exist. Used to notice outside edits.
     stamp: Option<(std::time::SystemTime, u64)>,
@@ -80,6 +84,7 @@ impl Notes {
             dirty: false,
             read_failed,
             rejected: false,
+            save_failed: false,
             stamp,
         }
     }
@@ -89,12 +94,12 @@ impl Notes {
     }
 
     /// Whether the notes will actually be saved (the file loaded fine, is
-    /// under the cap, and no edit was dropped); the panel shows this as the
-    /// "not saving" hint when false. This is a hint only: the textarea stays
-    /// editable, so the user can delete a dropped over-cap edit back under
-    /// the cap and have it accepted.
+    /// under the cap, no edit was dropped and the last save did not fail);
+    /// the panel shows this as the "not saving" hint when false. This is a
+    /// hint only: the textarea stays editable, so the user can delete a
+    /// dropped over-cap edit back under the cap and have it accepted.
     pub fn save_ok(&self) -> bool {
-        !self.read_failed && !self.rejected
+        !self.read_failed && !self.rejected && !self.save_failed
     }
 
     /// Whether the textarea must be read-only: the file could not be loaded
@@ -194,10 +199,17 @@ impl Notes {
             let mut bak = self.path.as_os_str().to_owned();
             bak.push(".bak");
             match std::fs::copy(&self.path, &bak) {
-                Ok(_) => eprintln!(
-                    "glasspane: notes file changed outside the overlay; kept that version as {}",
-                    bak.display()
-                ),
+                // Not eprintln!: it panics when stderr is gone (the terminal
+                // that started us closed, SIGHUP -> shutdown save), and that
+                // panic would abort before the write below.
+                Ok(_) => {
+                    use std::io::Write;
+                    let _ = writeln!(
+                        std::io::stderr(),
+                        "glasspane: notes file changed outside the overlay; kept that version as {}",
+                        bak.display()
+                    );
+                }
                 // Nothing there to preserve: a plain save.
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                 // Preservation is a precondition for replacing an external
@@ -205,8 +217,9 @@ impl Notes {
                 // do not overwrite the file.
                 Err(e) => {
                     eprintln!(
-                        "glasspane: could not back up the outside-changed notes file ({e}); not saving this run"
+                        "glasspane: could not back up the outside-changed notes file ({e}); not saving it yet"
                     );
+                    self.save_failed = true;
                     return;
                 }
             }
@@ -222,6 +235,7 @@ impl Notes {
         match crate::history::atomic_write(&self.path, self.text.as_bytes()) {
             Ok(()) => {
                 self.dirty = false;
+                self.save_failed = false;
                 self.stamp = stamp_of(&self.path);
             }
             Err(e) => {
@@ -231,9 +245,11 @@ impl Notes {
                 // an "external edit".
                 if self.live_file_is_ours() {
                     self.dirty = false;
+                    self.save_failed = false;
                     self.stamp = stamp_of(&self.path);
                 } else {
                     eprintln!("glasspane: could not save notes: {e}");
+                    self.save_failed = true;
                 }
             }
         }
@@ -426,6 +442,8 @@ mod tests {
             "the external version is not overwritten when it could not be preserved"
         );
         assert!(n.dirty, "the edit stays in memory for a later save");
+        assert!(!n.save_ok(), "the panel must say the edit is not saved");
+        assert!(!n.read_only(), "the edit can still be copied or changed");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -585,6 +603,16 @@ mod tests {
         n.set_text("x".to_string());
         n.save_if_dirty();
         assert!(n.dirty, "a failed save stays dirty for the next try");
+        assert!(
+            !n.save_ok(),
+            "the panel must not claim \"saved automatically\" while saves fail"
+        );
+        // Once the blocker is gone the next save lands and the hint clears.
+        std::fs::remove_file(&blocker).unwrap();
+        n.save_if_dirty();
+        assert!(!n.dirty);
+        assert!(n.save_ok(), "a successful save clears the failed-save hint");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "x");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

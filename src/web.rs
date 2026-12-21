@@ -208,8 +208,9 @@ pub struct NotesData {
     /// HUD opacity from config; the page scales its box background alpha.
     pub opacity: f64,
     pub pinned: bool,
-    /// false when the notes file could not be loaded this run or an edit
-    /// was dropped: the page shows the "not saving" hint. A hint only —
+    /// false when the notes file could not be loaded this run, an edit was
+    /// dropped or the last save failed: the page shows the "not saving"
+    /// hint. A hint only —
     /// the textarea stays editable so a dropped over-cap edit can be fixed.
     pub save_ok: bool,
     /// true when the notes file could not be loaded this run: the page
@@ -318,15 +319,48 @@ fn new_view(html: &str, width: i32, height: i32) -> webkit6::WebView {
         true
     });
 
+    // The default right-click menu offers Reload, which the policy above lets
+    // through (it is about:blank again): the page restarts empty, and since
+    // Rust skips no-change pushes it stays empty. On the notes page the next
+    // keystroke would then post that empty text and save it over notes.txt.
+    // Drop the navigation items; editing items (copy, paste) stay.
+    view.connect_context_menu(|_, menu, _| {
+        for item in menu.items() {
+            if is_navigation_action(item.stock_action()) {
+                menu.remove(&item);
+            }
+        }
+        // Nothing useful left (only separators, or nothing): show no menu.
+        menu.items().iter().all(|item| item.is_separator())
+    });
+
     view.load_html(html, None);
     // ponytail: fixed size; measure document height via JS if panels grow.
     view.set_size_request(width, height);
     view
 }
 
+/// Context-menu actions that navigate or reload the page; a panel page must
+/// never restart, or it loses the state Rust pushed into it.
+fn is_navigation_action(action: webkit6::ContextMenuAction) -> bool {
+    use webkit6::ContextMenuAction::*;
+    matches!(action, GoBack | GoForward | Stop | Reload)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn context_menu_drops_reload_but_keeps_editing() {
+        use webkit6::ContextMenuAction::*;
+        for action in [GoBack, GoForward, Stop, Reload] {
+            assert!(is_navigation_action(action), "{action:?} must be removed");
+        }
+        for action in [Copy, Cut, Paste, SelectAll] {
+            assert!(!is_navigation_action(action), "{action:?} must stay");
+        }
+    }
 
     #[test]
     fn update_script_escapes_json_safely() {
