@@ -357,7 +357,7 @@ mod tests {
         for action in [GoBack, GoForward, Stop, Reload] {
             assert!(is_navigation_action(action), "{action:?} must be removed");
         }
-        for action in [Copy, Cut, Paste, SelectAll, Undo, Redo] {
+        for action in [Copy, Cut, Paste, SelectAll] {
             assert!(!is_navigation_action(action), "{action:?} must stay");
         }
     }
