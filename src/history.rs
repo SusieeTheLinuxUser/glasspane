@@ -200,7 +200,12 @@ impl History {
         }
         match write_sessions(&self.path, &self.sessions, self.pending_resume) {
             Ok(()) => self.dirty = false,
-            Err(e) => eprintln!("glasspane: could not save play history: {e}"),
+            // Not eprintln!: it panics on a closed stderr (SIGHUP after the
+            // terminal closed), which would skip the notes save that follows
+            // in the shutdown handler.
+            Err(e) => {
+                let _ = writeln!(std::io::stderr(), "glasspane: could not save play history: {e}");
+            }
         }
     }
 }
