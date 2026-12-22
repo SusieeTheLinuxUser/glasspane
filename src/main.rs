@@ -12,10 +12,11 @@ mod timers;
 mod web;
 
 use std::cell::{Cell, RefCell};
+use std::pin::pin;
 use std::rc::Rc;
 use std::time::Duration;
 
-use ashpd::desktop::global_shortcuts::{GlobalShortcuts, NewShortcut};
+use ashpd::desktop::global_shortcuts::{GlobalShortcuts, NewShortcut, Shortcut};
 use futures_util::StreamExt;
 use gtk4::{self as gtk, cairo, gdk, glib, prelude::*};
 use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
@@ -1033,7 +1034,10 @@ fn build(app: &gtk::Application) {
         if key == gdk::Key::Escape && o.takes_input() {
             o.interactive.set(false);
             o.notes.set(false);
-            o.close_timers();
+            // Leaving another panel must not clear a cue nobody has read yet.
+            if o.timers.get() {
+                o.close_timers();
+            }
             o.notes_store.borrow_mut().save_if_dirty();
             o.apply();
             return glib::Propagation::Stop;
@@ -1197,8 +1201,9 @@ async fn listen_for_shortcut(
             .preferred_trigger(TIMERS_TRIGGER),
     ];
     // Subscribe before binding so a signal sent right after the bind is not missed.
-    let activated = portal.receive_activated().await?;
-    let closed = session.receive_closed().await?;
+    let mut activated = pin!(portal.receive_activated().await?.fuse());
+    let mut changed = pin!(portal.receive_shortcuts_changed().await?.fuse());
+    let mut closed = pin!(session.receive_closed().await?.fuse());
     let bound = portal
         .bind_shortcuts(&session, &shortcuts, None, Default::default())
         .await?
@@ -1212,36 +1217,40 @@ async fn listen_for_shortcut(
     ] {
         // After "Cancel" in its dialog KDE still lists the shortcut, but
         // without a key, and it never asks again.
-        let key = bound
-            .shortcuts()
-            .iter()
-            .find(|s| s.id() == id)
-            .map_or("", |s| s.trigger_description());
-        if key.is_empty() {
+        if key_of(bound.shortcuts(), id).is_none() {
             eprintln!(
                 "glasspane: the portal did not bind shortcut \"{id}\"; set it in System Settings -> Shortcuts"
             );
-        } else if id == TIMERS_SHORTCUT_ID {
-            timers_key.replace(key.to_string());
         }
     }
-    futures_util::pin_mut!(activated, closed);
+    let learn_key = |shortcuts: &[Shortcut]| {
+        if let Some(key) = key_of(shortcuts, TIMERS_SHORTCUT_ID) {
+            timers_key.replace(key.to_string());
+        }
+    };
+    learn_key(bound.shortcuts());
     // Returns why listening stopped: the portal closed the session, or the
     // activation stream ended (e.g. the D-Bus connection went away).
     loop {
-        match futures_util::future::select(activated.next(), closed.next()).await {
-            futures_util::future::Either::Left((Some(event), _)) => {
-                on_shortcut(event.shortcut_id())
-            }
-            futures_util::future::Either::Left((None, _)) => {
-                return Ok("activation stream ended");
-            }
-            futures_util::future::Either::Right((Some(_), _)) => return Ok("closed the session"),
-            futures_util::future::Either::Right((None, _)) => {
-                return Ok("session signal stream ended");
-            }
+        futures_util::select! {
+            event = activated.next() => match event {
+                Some(event) => on_shortcut(event.shortcut_id()),
+                None => return Ok("activation stream ended"),
+            },
+            // The user set another key in System Settings.
+            event = changed.select_next_some() => learn_key(event.shortcuts()),
+            event = closed.next() => return Ok(match event {
+                Some(_) => "closed the session",
+                None => "session signal stream ended",
+            }),
         }
     }
+}
+
+/// The key a shortcut has; `None` when the portal lists it without one.
+fn key_of<'a>(shortcuts: &'a [Shortcut], id: &str) -> Option<&'a str> {
+    let shortcut = shortcuts.iter().find(|s| s.id() == id)?;
+    Some(shortcut.trigger_description()).filter(|key| !key.is_empty())
 }
 
 #[cfg(test)]

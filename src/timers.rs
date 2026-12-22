@@ -39,6 +39,11 @@ struct Preset {
     secs: u32,
 }
 
+/// A name without control characters: glib panics on a NUL in debug builds.
+fn clean(name: &str) -> String {
+    name.chars().filter(|c| !c.is_control()).collect()
+}
+
 /// What the page asks for when a button is pressed, as JSON
 /// (`{"op":"start","id":2}`).
 #[derive(Debug, PartialEq, Deserialize)]
@@ -169,7 +174,7 @@ impl Timers {
         };
         timers.push("Stopwatch".to_string(), None);
         for preset in presets {
-            timers.push(preset.name, Some(preset.secs));
+            timers.push(clean(&preset.name), Some(preset.secs));
         }
         timers
     }
@@ -221,11 +226,7 @@ impl Timers {
                 self.save_presets();
             }
             Action::Add { name, secs } => {
-                let name: String = name
-                    .chars()
-                    .filter(|c| !c.is_control())
-                    .take(MAX_NAME)
-                    .collect();
+                let name: String = clean(&name).chars().take(MAX_NAME).collect();
                 let name = name.trim();
                 if name.is_empty() || !(1..=MAX_SECS).contains(&secs) {
                     return;
@@ -561,6 +562,23 @@ mod tests {
         let rows = t.rows();
         let name = &rows.last().unwrap().name;
         assert!(name.starts_with("abx") && name.len() == MAX_NAME, "{name}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_name_in_the_file_cannot_break_the_cue() {
+        let dir = temp_dir("timers-names");
+        let path = dir.join("timers.json");
+        let long = "x".repeat(100);
+        let text = format!(r#"[{{"name":"a\u0000\nb","secs":1}},{{"name":"{long}","secs":2}}]"#);
+        std::fs::write(&path, text).unwrap();
+        let names: Vec<String> = Timers::open(path)
+            .rows()
+            .into_iter()
+            .map(|r| r.name)
+            .collect();
+        // A long name typed into the file stays: a save must not shorten it.
+        assert_eq!(names, ["Stopwatch", "ab", &long]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
