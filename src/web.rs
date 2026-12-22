@@ -5,7 +5,7 @@ use std::path::Path;
 use gtk4::{gdk, glib, prelude::*};
 use webkit6::prelude::*;
 
-use crate::{game, history};
+use crate::{game, history, timers};
 
 /// One refresh of the info box, serialized to the panel page as JSON.
 #[derive(serde::Serialize)]
@@ -245,12 +245,72 @@ pub const NOTES_MESSAGE_HANDLER: &str = "notes";
 /// message handler, registered here before the page loads.
 pub fn new_notes_view() -> webkit6::WebView {
     let view = new_view(include_str!("../data/notes.html"), 340, 220);
-    if let Some(ucm) = view.user_content_manager()
-        && !ucm.register_script_message_handler(NOTES_MESSAGE_HANDLER, None)
-    {
-        eprintln!("glasspane: could not register the notes script message handler");
-    }
+    register_message_handler(&view, NOTES_MESSAGE_HANDLER);
     view
+}
+
+/// Lets the page post messages to Rust under `name`.
+fn register_message_handler(view: &webkit6::WebView, name: &str) {
+    if let Some(ucm) = view.user_content_manager()
+        && !ucm.register_script_message_handler(name, None)
+    {
+        eprintln!("glasspane: could not register the {name} script message handler");
+    }
+}
+
+/// One refresh of the timers panel, serialized to the timers page as JSON.
+#[derive(serde::Serialize)]
+pub struct TimersData {
+    /// `timers::now_ms()`: the page works out the digits of a running timer
+    /// from this and `Row::zero`.
+    pub now: i64,
+    pub rows: Vec<timers::Row>,
+    /// The panel itself is closed: show only the timers in use, nothing to
+    /// click.
+    pub compact: bool,
+    /// HUD opacity from config; the page scales its box background alpha.
+    pub opacity: f64,
+    pub pinned: bool,
+    /// false: changed presets do not reach the file, and the page says so.
+    pub save_ok: bool,
+}
+
+/// JS snippet that pushes `data` into `window.timers.update` on the timers page.
+pub fn timers_update_script(data: &TimersData) -> String {
+    format!(
+        "window.timers && window.timers.update({});",
+        serde_json::to_string(data).expect("TimersData serializes")
+    )
+}
+
+/// Name of the script message handler the timers page posts button presses to
+/// (JSON text, see `timers::Action`).
+pub const TIMERS_MESSAGE_HANDLER: &str = "timers";
+
+/// The timers panel (data/timers.html): stopwatch and countdowns, right under
+/// the info box. `refresh_timers` resizes it to the content.
+pub fn new_timers_view() -> webkit6::WebView {
+    let view = new_view(
+        include_str!("../data/timers.html"),
+        340,
+        timers_view_height(false, 0),
+    );
+    register_message_handler(&view, TIMERS_MESSAGE_HANDLER);
+    view
+}
+
+/// Height of the timers view with `rows` visible rows, matching
+/// data/timers.html's CSS: 20 px padding, then either 22 px per row (compact)
+/// or 22 px of header, 28 px per row and 34 px of form. Capped so a long list
+/// cannot cover the screen; timers.html scrolls what does not fit.
+pub fn timers_view_height(compact: bool, rows: usize) -> i32 {
+    const MAX: i32 = 480;
+    let rows = rows as i32;
+    if compact {
+        (20 + rows * 22).min(MAX)
+    } else {
+        (20 + 22 + rows * 28 + 34).min(MAX)
+    }
 }
 
 /// Height of the stats view for a payload, matching data/stats.html's CSS
@@ -338,6 +398,22 @@ fn new_view(html: &str, width: i32, height: i32) -> webkit6::WebView {
     // ponytail: fixed size; measure document height via JS if panels grow.
     view.set_size_request(width, height);
     view
+}
+
+/// What to put into the window for a panel page: the view, held at the size
+/// it was given with `set_size_request`. On its own a WebView also asks for
+/// the size of its page, which is never smaller than the view already is: it
+/// came up as big as the window and never shrank again. An `Overlay` does not
+/// count what its overlay child asks for.
+pub fn framed(view: &webkit6::WebView) -> gtk4::Overlay {
+    let frame = gtk4::Overlay::new();
+    frame.add_overlay(view);
+    for property in ["visible", "width-request", "height-request"] {
+        view.bind_property(property, &frame, property)
+            .sync_create()
+            .build();
+    }
+    frame
 }
 
 /// Context-menu actions that navigate or reload the page; a panel page must

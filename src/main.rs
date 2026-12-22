@@ -8,10 +8,12 @@ mod gear;
 mod history;
 mod notes;
 mod sysinfo;
+mod timers;
 mod web;
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
+use std::time::Duration;
 
 use ashpd::desktop::global_shortcuts::{GlobalShortcuts, NewShortcut};
 use futures_util::StreamExt;
@@ -28,6 +30,11 @@ const STATS_SHORTCUT_ID: &str = "stats";
 const STATS_TRIGGER: &str = "SHIFT+F4";
 const NOTES_SHORTCUT_ID: &str = "notes";
 const NOTES_TRIGGER: &str = "SHIFT+F5";
+const TIMERS_SHORTCUT_ID: &str = "timers";
+const TIMERS_TRIGGER: &str = "SHIFT+F6";
+
+/// How long "time's up" stays on screen unless it is dismissed, in ms.
+const CUE_MS: i64 = 60_000;
 
 /// The native panel CSS with the HUD opacity from config folded into the
 /// background alphas (the HTML pages scale their box alpha the same way).
@@ -46,6 +53,17 @@ window.interactive {{ background: rgba(0, 0, 0, {}); }}
 .pinned .panel {{ background: rgba(20, 20, 28, {}); }}
 .panel .title {{ font-weight: bold; font-size: 20px; }}
 .panel .dim {{ opacity: 0.75; font-size: 15px; }}
+.cue {{
+  background: #ffb84d;
+  color: #14141c;
+  border-radius: 12px;
+  margin-bottom: 10px;
+  padding: 12px 22px;
+  font-weight: bold;
+  font-size: 22px;
+  animation: cue 600ms ease-in-out 9 alternate;
+}}
+@keyframes cue {{ from {{ opacity: 0.3; }} }}
 ",
         0.35 * opacity,
         0.88 * opacity,
@@ -53,8 +71,8 @@ window.interactive {{ background: rgba(0, 0, 0, {}); }}
     )
 }
 
-/// Places the panel box inside the full-size window per the configured
-/// `[hud] position` (the window keeps all four edges anchored).
+/// Places the box with the cue and the panel inside the full-size window per
+/// the configured `[hud] position` (the window keeps all four edges anchored).
 fn apply_position(panel: &gtk::Box, position: config::HudPosition) {
     use config::HudPosition::*;
     const MARGIN: i32 = 48;
@@ -145,6 +163,11 @@ fn status_text(
 
 struct Overlay {
     window: gtk::ApplicationWindow,
+    /// One label per countdown that just ended, above the panel. Native, and
+    /// not inside `panel`: it shows with the panel hidden and without a page.
+    cue: gtk::Box,
+    /// `timers::now_ms()` at which the cue goes away by itself.
+    cue_until: Cell<i64>,
     panel: gtk::Box,
     /// Native fallback box (the "panel" css class lives here now).
     native: gtk::Box,
@@ -192,6 +215,13 @@ struct Overlay {
     /// Last notes payload pushed to the page, to skip no-change pushes (a
     /// push would reset the textarea's cursor while the user types).
     notes_last: RefCell<Option<String>>,
+    /// Timers panel (stopwatch and countdowns) webview.
+    timers_view: webkit6::WebView,
+    /// The timers page finished loading and is usable.
+    timers_ready: Cell<bool>,
+    /// The timers page failed for good; the panel is hidden for the rest of
+    /// the run. Running countdowns still end with the native cue.
+    timers_failed: Cell<bool>,
     /// Interactive: panel shown, dimmed, whole surface takes clicks and keys.
     interactive: Cell<bool>,
     /// Pinned: panel shown but still click-through (never takes clicks or keys).
@@ -203,6 +233,11 @@ struct Overlay {
     notes: Cell<bool>,
     /// The notes text, edited from the panel and saved every 30 s and on exit.
     notes_store: RefCell<notes::Notes>,
+    /// Timers panel open (own toggle, not persisted). Takes clicks and keys
+    /// like notes; Escape closes it. While it is closed the timers in use
+    /// still show, without controls, wherever the panel shows.
+    timers: Cell<bool>,
+    timers_store: RefCell<timers::Timers>,
     /// HUD opacity from `[hud] opacity` (constant for the run).
     opacity: f64,
     /// Play history, updated on every detection and saved every 30 s.
@@ -211,10 +246,11 @@ struct Overlay {
 
 impl Overlay {
     /// Derives everything from the flags: panel visible = interactive || pinned
-    /// || stats || notes; dimming + keyboard grab + full input region =
-    /// interactive || notes (the notes textarea must be typeable).
+    /// || stats || notes || timers; dimming + keyboard grab + full input region
+    /// = interactive || notes || timers (the notes textarea and the form for a
+    /// new countdown must be typeable).
     fn apply(&self) {
-        let takes_input = self.interactive.get() || self.notes.get();
+        let takes_input = self.interactive.get() || self.notes.get() || self.timers.get();
         let pinned = self.pinned.get();
         let stats = self.stats.get();
         let notes = self.notes.get();
@@ -231,6 +267,11 @@ impl Overlay {
         } else {
             self.window.remove_css_class("pinned");
         }
+        // Off the screen first when input is given back: that is what makes
+        // KWin return the keyboard to the game.
+        if !takes_input && self.window.keyboard_mode() != KeyboardMode::None {
+            self.window.set_visible(false);
+        }
         self.panel.set_visible(takes_input || pinned || stats);
         // The stats and notes views follow their own toggles even while the
         // parent panel stays visible through pinned/interactive; they only
@@ -239,12 +280,22 @@ impl Overlay {
             .set_visible(stats && self.stats_ready.get() && !self.stats_failed.get());
         self.notes_view
             .set_visible(notes && self.notes_ready.get() && !self.notes_failed.get());
+        self.timers_view.set_visible(self.timers_shown());
         self.window.set_keyboard_mode(if takes_input {
             KeyboardMode::Exclusive
         } else {
             KeyboardMode::None
         });
         set_input_region(&self.window, takes_input);
+        self.update_window();
+    }
+
+    /// Keeps the window on screen only while there is something to see. Left
+    /// up, it would lie over the game for nothing, and GTK skips a frame with
+    /// nothing to draw: the closed panel would stay visible and keep the input.
+    fn update_window(&self) {
+        self.window
+            .set_visible(self.panel.get_visible() || self.cue.first_child().is_some());
     }
 
     fn refresh(&self) {
@@ -326,6 +377,102 @@ impl Overlay {
         self.refresh_gear();
         self.refresh_stats(detected.as_ref());
         self.refresh_notes();
+        self.refresh_timers();
+    }
+
+    /// The timers page has something to show: the open panel, or timers in use.
+    fn timers_shown(&self) -> bool {
+        self.timers_ready.get()
+            && !self.timers_failed.get()
+            && (self.timers.get() || self.timers_store.borrow().in_use() > 0)
+    }
+
+    /// Pushes the timers to their page. Unlike the other pages this is never
+    /// skipped as "no change": the clock in the push is what puts the digits
+    /// right after the PC slept, and the page changes its rows in place.
+    fn refresh_timers(&self) {
+        if !self.timers_shown() {
+            return;
+        }
+        let Some(now) = timers::now_ms() else { return };
+        let store = self.timers_store.borrow();
+        let rows = store.rows();
+        let compact = !self.timers.get();
+        let height =
+            web::timers_view_height(compact, if compact { store.in_use() } else { rows.len() });
+        self.timers_view.set_size_request(340, height);
+        let script = web::timers_update_script(&web::TimersData {
+            now,
+            rows,
+            compact,
+            opacity: self.opacity,
+            pinned: self.pinned_hud(),
+            save_ok: store.save_ok(),
+        });
+        self.timers_view.evaluate_javascript(
+            &script,
+            None,
+            None,
+            None::<&gtk::gio::Cancellable>,
+            |_| {},
+        );
+    }
+
+    /// Opens or closes the timers panel. Either way the user has now seen what
+    /// ended, so the cue goes away; closing also puts ended countdowns back to
+    /// their full time.
+    fn set_timers(&self, open: bool) {
+        self.timers.set(open);
+        self.hide_cue();
+        if !open {
+            self.timers_store.borrow_mut().clear_ended();
+        }
+    }
+
+    /// Shows the cue for countdowns that are over, and hides it again later.
+    /// Called every 2 s, which costs nothing while no countdown runs. Only the
+    /// last seconds of a countdown get a timeout of their own, so the cue is
+    /// on time; that timeout stands still while the PC sleeps, and the first
+    /// call after waking finds the end instead.
+    fn check_timers(self: &Rc<Self>) {
+        let cue_shown = self.cue.first_child().is_some();
+        if !cue_shown && self.timers_store.borrow().next_end().is_none() {
+            return;
+        }
+        let Some(now) = timers::now_ms() else { return };
+        let ended = self.timers_store.borrow_mut().ring(now);
+        if !ended.is_empty() {
+            self.cue_until.set(now + CUE_MS);
+            for text in ended {
+                // A new label each time, so its animation runs from the start.
+                let label = gtk::Label::new(Some(&text));
+                label.add_css_class("cue");
+                label.set_wrap(true);
+                label.set_wrap_mode(gtk::pango::WrapMode::WordChar);
+                label.set_max_width_chars(36);
+                self.cue.append(&label);
+            }
+            self.update_window();
+            self.refresh_timers();
+        } else if cue_shown && now >= self.cue_until.get() {
+            self.hide_cue();
+            self.update_window();
+        }
+        let next_end = self.timers_store.borrow().next_end();
+        if let Some(left) = next_end.map(|end| end - now)
+            && left < 3000
+        {
+            let o = self.clone();
+            glib::timeout_add_local_once(Duration::from_millis(left as u64), move || {
+                o.check_timers()
+            });
+        }
+    }
+
+    fn hide_cue(&self) {
+        while let Some(label) = self.cue.first_child() {
+            self.cue.remove(&label);
+        }
     }
 
     /// Pushes the notes text to the notes page. Skipped while the payload is
@@ -459,7 +606,7 @@ impl Overlay {
 
     /// Pinned look (lighter box): pinned and not taking input, same as the native css class.
     fn pinned_hud(&self) -> bool {
-        self.pinned.get() && !self.interactive.get() && !self.notes.get()
+        self.pinned.get() && !self.interactive.get() && !self.notes.get() && !self.timers.get()
     }
 
     /// The HTML panel is unusable for the rest of the run: show the native box again.
@@ -586,8 +733,7 @@ fn build(app: &gtk::Application) {
 
     // Outer box only positions and shows/hides; the "panel" look is either the
     // native fallback box or the HTML page (webview) beside it.
-    let panel = gtk::Box::new(gtk::Orientation::Vertical, 0);
-    apply_position(&panel, config::load_position());
+    let panel = gtk::Box::new(gtk::Orientation::Vertical, 10);
 
     let native = gtk::Box::new(gtk::Orientation::Vertical, 0);
     native.add_css_class("panel");
@@ -598,26 +744,32 @@ fn build(app: &gtk::Application) {
 
     let gear_view = web::new_gear_view();
     gear_view.set_visible(false);
-    gear_view.set_margin_top(10);
 
     let stats_view = web::new_stats_view();
     stats_view.set_visible(false);
-    stats_view.set_margin_top(10);
 
     let notes_view = web::new_notes_view();
     notes_view.set_visible(false);
-    notes_view.set_margin_top(10);
+
+    let timers_view = web::new_timers_view();
+    timers_view.set_visible(false);
 
     panel.append(&native);
-    panel.append(&web_view);
-    panel.append(&gear_view);
-    panel.append(&stats_view);
-    panel.append(&notes_view);
+    for view in [&web_view, &timers_view, &gear_view, &stats_view, &notes_view] {
+        panel.append(&web::framed(view));
+    }
     panel.set_visible(false);
-    window.set_child(Some(&panel));
+    let cue = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    let stack = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    stack.append(&cue);
+    stack.append(&panel);
+    apply_position(&stack, config::load_position());
+    window.set_child(Some(&stack));
 
     let overlay = Rc::new(Overlay {
         window,
+        cue,
+        cue_until: Cell::new(0),
         panel,
         native,
         web_view,
@@ -643,15 +795,20 @@ fn build(app: &gtk::Application) {
         notes_ready: Cell::new(false),
         notes_failed: Cell::new(false),
         notes_last: RefCell::new(None),
+        timers_view,
+        timers_ready: Cell::new(false),
+        timers_failed: Cell::new(false),
         interactive: Cell::new(false),
         // A pinned HUD comes back after a restart.
         pinned: Cell::new(config::load_pinned()),
-        // The stats and notes panels are in-memory toggles, not persisted.
+        // The stats, notes and timers panels are in-memory toggles, not persisted.
         stats: Cell::new(false),
         notes: Cell::new(false),
+        timers: Cell::new(false),
         opacity,
         history: RefCell::new(history::History::open_default()),
         notes_store: RefCell::new(notes::Notes::open_default()),
+        timers_store: RefCell::new(timers::Timers::open_default()),
     });
     overlay.apply();
 
@@ -801,6 +958,52 @@ fn build(app: &gtk::Application) {
         );
     }
 
+    // The timers panel has no native fallback: if its page fails, hide it for
+    // the rest of the run and release the input it may have grabbed.
+    let o = overlay.clone();
+    overlay.timers_view.connect_load_changed(move |_, event| {
+        if event == webkit6::LoadEvent::Finished && !o.timers_ready.get() && !o.timers_failed.get()
+        {
+            o.timers_ready.set(true);
+            o.apply();
+        }
+    });
+    let o = overlay.clone();
+    overlay
+        .timers_view
+        .connect_load_failed(move |_, _, uri, err| {
+            eprintln!("glasspane: timers panel failed, hiding it: {uri}: {err}");
+            o.timers_failed.set(true);
+            o.timers.set(false);
+            o.apply();
+            true
+        });
+    let o = overlay.clone();
+    overlay
+        .timers_view
+        .connect_web_process_terminated(move |_, reason| {
+            eprintln!(
+                "glasspane: timers panel failed, hiding it: web process terminated ({reason:?})"
+            );
+            o.timers_failed.set(true);
+            o.timers.set(false);
+            o.apply();
+        });
+    if let Some(ucm) = overlay.timers_view.user_content_manager() {
+        let o = overlay.clone();
+        ucm.connect_script_message_received(
+            Some(web::TIMERS_MESSAGE_HANDLER),
+            move |_, value: &webkit6::javascriptcore::Value| {
+                let action = serde_json::from_str(&value.to_str());
+                if let (Ok(action), Some(now)) = (action, timers::now_ms()) {
+                    o.timers_store.borrow_mut().act(action, now);
+                    o.refresh_timers();
+                    o.check_timers();
+                }
+            },
+        );
+    }
+
     // Persist the play history on shutdown, recording the running game first so
     // the time since the last 30 s poll is not lost.
     let o = overlay.clone();
@@ -808,6 +1011,7 @@ fn build(app: &gtk::Application) {
         detect_and_record(&o.history);
         o.history.borrow_mut().save_if_dirty();
         o.notes_store.borrow_mut().save_if_dirty();
+        o.timers_store.borrow_mut().save_if_dirty();
     });
 
     // GApplication does not handle SIGHUP/SIGTERM/SIGINT, so closing the terminal that
@@ -838,7 +1042,7 @@ fn build(app: &gtk::Application) {
             ),
         }
     }
-    overlay.window.present();
+    overlay.apply();
 
     // Escape leaves interactive mode too, so the keyboard grab is never a trap.
     let keys = gtk::EventControllerKey::new();
@@ -846,10 +1050,12 @@ fn build(app: &gtk::Application) {
     keys.set_propagation_phase(gtk::PropagationPhase::Capture);
     let o = overlay.clone();
     keys.connect_key_pressed(move |_, key, _, _| {
-        // Escape also leaves the notes panel, so the keyboard grab is never a trap.
-        if key == gdk::Key::Escape && (o.interactive.get() || o.notes.get()) {
+        // Escape also leaves the notes and timers panels, so the keyboard grab
+        // is never a trap.
+        if key == gdk::Key::Escape && (o.interactive.get() || o.notes.get() || o.timers.get()) {
             o.interactive.set(false);
             o.notes.set(false);
+            o.set_timers(false);
             o.notes_store.borrow_mut().save_if_dirty();
             o.apply();
             return glib::Propagation::Stop;
@@ -860,18 +1066,26 @@ fn build(app: &gtk::Application) {
 
     let o = overlay.clone();
     glib::timeout_add_seconds_local(2, move || {
-        if o.interactive.get() || o.pinned.get() || o.stats.get() || o.notes.get() {
+        if o.interactive.get()
+            || o.pinned.get()
+            || o.stats.get()
+            || o.notes.get()
+            || o.timers.get()
+        {
             o.refresh();
         }
+        o.check_timers();
         glib::ControlFlow::Continue
     });
 
-    // Track play time even while the panel is hidden; save history and notes every 30 s.
+    // Track play time even while the panel is hidden; save history, notes and
+    // timer presets every 30 s.
     let o = overlay.clone();
     glib::timeout_add_seconds_local(30, move || {
         detect_and_record(&o.history);
         o.history.borrow_mut().save_if_dirty();
         o.notes_store.borrow_mut().save_if_dirty();
+        o.timers_store.borrow_mut().save_if_dirty();
         glib::ControlFlow::Continue
     });
 
@@ -953,6 +1167,17 @@ fn bind_shortcuts(app: &gtk::Application, o: Rc<Overlay>, failed: Rc<Cell<bool>>
                     );
                 }
             }
+            TIMERS_SHORTCUT_ID => {
+                if o.timers_failed.get() {
+                    eprintln!("glasspane: the timers panel is unavailable this run");
+                    return;
+                }
+                o.set_timers(!o.timers.get());
+                o.apply();
+                if o.timers.get() {
+                    o.timers_view.grab_focus();
+                }
+            }
             _ => {}
         };
         match listen_for_shortcut(dispatch).await {
@@ -988,6 +1213,8 @@ async fn listen_for_shortcut(on_shortcut: impl Fn(&str)) -> ashpd::Result<&'stat
             .preferred_trigger(STATS_TRIGGER),
         NewShortcut::new(NOTES_SHORTCUT_ID, "Show or hide the notes panel")
             .preferred_trigger(NOTES_TRIGGER),
+        NewShortcut::new(TIMERS_SHORTCUT_ID, "Show or hide the timers panel")
+            .preferred_trigger(TIMERS_TRIGGER),
     ];
     // Subscribe before binding so a signal sent right after the bind is not missed.
     let activated = portal.receive_activated().await?;
@@ -1001,6 +1228,7 @@ async fn listen_for_shortcut(on_shortcut: impl Fn(&str)) -> ashpd::Result<&'stat
         PIN_SHORTCUT_ID,
         STATS_SHORTCUT_ID,
         NOTES_SHORTCUT_ID,
+        TIMERS_SHORTCUT_ID,
     ] {
         if !bound.shortcuts().iter().any(|s| s.id() == id) {
             eprintln!(

@@ -1,5 +1,6 @@
 //! Free-text notes in `$XDG_DATA_HOME/glasspane/notes.txt` (plain UTF-8 text,
-//! atomic rewrite on save, shared with the play history's atomic_write).
+//! atomic rewrite on save, shared with the play history's atomic_write). The
+//! timers panel keeps its presets (timers.json) in the same kind of store.
 
 use std::path::PathBuf;
 
@@ -52,7 +53,7 @@ impl Notes {
         match std::fs::metadata(&path) {
             Ok(meta) if meta.len() > MAX_NOTES_BYTES => {
                 eprintln!(
-                    "glasspane: notes file {} is over the {} MiB cap; not loading or saving it this run",
+                    "glasspane: {} is over the {} MiB cap; not loading or saving it this run",
                     path.display(),
                     MAX_NOTES_BYTES / (1024 * 1024),
                 );
@@ -62,7 +63,7 @@ impl Notes {
                 Ok(bytes) => text = String::from_utf8_lossy(&bytes).into_owned(),
                 Err(e) => {
                     eprintln!(
-                        "glasspane: could not read notes {}: {e}; not saving this run",
+                        "glasspane: could not read {}: {e}; not saving it this run",
                         path.display()
                     );
                     read_failed = true;
@@ -71,7 +72,7 @@ impl Notes {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => {
                 eprintln!(
-                    "glasspane: could not read notes {}: {e}; not saving this run",
+                    "glasspane: could not read {}: {e}; not saving it this run",
                     path.display()
                 );
                 read_failed = true;
@@ -122,7 +123,7 @@ impl Notes {
         match std::fs::metadata(&self.path) {
             Ok(meta) if meta.len() > MAX_NOTES_BYTES => {
                 eprintln!(
-                    "glasspane: notes file {} went over the size cap; not saving this run",
+                    "glasspane: {} went over the size cap; not saving it this run",
                     self.path.display()
                 );
                 self.read_failed = true;
@@ -137,7 +138,7 @@ impl Notes {
                 }
                 Err(e) => {
                     eprintln!(
-                        "glasspane: could not reload notes {}: {e}; not saving this run",
+                        "glasspane: could not reload {}: {e}; not saving it this run",
                         self.path.display()
                     );
                     self.read_failed = true;
@@ -150,7 +151,7 @@ impl Notes {
             }
             Err(e) => {
                 eprintln!(
-                    "glasspane: could not reload notes {}: {e}; not saving this run",
+                    "glasspane: could not reload {}: {e}; not saving it this run",
                     self.path.display()
                 );
                 self.read_failed = true;
@@ -162,7 +163,10 @@ impl Notes {
     /// over the cap is rejected (and flagged) rather than silently unsaved.
     pub fn set_text(&mut self, text: String) {
         if text.len() as u64 > MAX_NOTES_BYTES {
-            eprintln!("glasspane: notes over the size cap are dropped, not saved");
+            eprintln!(
+                "glasspane: an edit over the size cap of {} is dropped, not saved",
+                self.path.display()
+            );
             self.rejected = true;
             return;
         }
@@ -190,7 +194,7 @@ impl Notes {
                 && len > MAX_NOTES_BYTES
             {
                 eprintln!(
-                    "glasspane: notes file {} is over the size cap; not overwriting it this run",
+                    "glasspane: {} is over the size cap; not overwriting it this run",
                     self.path.display()
                 );
                 self.read_failed = true;
@@ -206,7 +210,8 @@ impl Notes {
                     use std::io::Write;
                     let _ = writeln!(
                         std::io::stderr(),
-                        "glasspane: notes file changed outside the overlay; kept that version as {}",
+                        "glasspane: {} changed outside the overlay; kept that version as {}",
+                        self.path.display(),
                         bak.display()
                     );
                 }
@@ -217,7 +222,8 @@ impl Notes {
                 // do not overwrite the file.
                 Err(e) => {
                     eprintln!(
-                        "glasspane: could not back up the outside-changed notes file ({e}); not saving it yet"
+                        "glasspane: could not back up the outside-changed {} ({e}); not saving it yet",
+                        self.path.display()
                     );
                     self.save_failed = true;
                     return;
@@ -227,7 +233,8 @@ impl Notes {
             // and keep the dirty edit for the next save.
             if stamp_of(&self.path) != current {
                 eprintln!(
-                    "glasspane: notes file changed again during the save; retrying next round"
+                    "glasspane: {} changed again during the save; retrying next round",
+                    self.path.display()
                 );
                 return;
             }
@@ -248,7 +255,7 @@ impl Notes {
                     self.save_failed = false;
                     self.stamp = stamp_of(&self.path);
                 } else {
-                    eprintln!("glasspane: could not save notes: {e}");
+                    eprintln!("glasspane: could not save {}: {e}", self.path.display());
                     self.save_failed = true;
                 }
             }
