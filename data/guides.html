@@ -1,0 +1,143 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
+<title>Glasspane guides panel</title>
+<style>
+html, body { background: transparent; margin: 0; height: 100%; overflow: hidden; }
+/* The view is as tall as the screen. The box takes what the guide needs of it,
+   at the edge of the screen. */
+body { font-family: system-ui, sans-serif; display: flex; flex-direction: column; align-items: flex-end; }
+body.left { align-items: flex-start; }
+#box {
+  box-sizing: border-box;
+  min-width: 340px;
+  max-width: 100%;
+  max-height: 100%;
+  display: flex;
+  flex-direction: column;
+  background: rgba(20, 20, 28, 0.88);
+  color: #f2f2f7;
+  border-radius: 12px;
+  padding: 10px 14px;
+}
+/* Only the guide decides how wide the box gets, not its name or the list. */
+#head, #nav { contain: inline-size; }
+#head { display: flex; justify-content: space-between; gap: 12px; font-weight: bold; font-size: 14px; line-height: 18px; }
+#name { min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+#hint { font-weight: normal; opacity: 0.75; font-size: 12px; white-space: nowrap; }
+#nav { margin-top: 4px; max-height: 104px; flex: none; overflow-y: auto; }
+button {
+  max-width: 100%;
+  height: 22px;
+  margin: 2px 4px 2px 0;
+  padding: 0 8px;
+  border: none;
+  border-radius: 6px;
+  background: rgba(255, 255, 255, 0.14);
+  color: inherit;
+  font: inherit;
+  font-size: 12px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+button:hover { background: rgba(255, 255, 255, 0.28); }
+button:focus-visible { outline: 2px solid #7cc4ff; outline-offset: -2px; }
+button[aria-pressed="true"] { background: #7cc4ff; color: #14141c; }
+/* The scrollbar goes into the padding of #box. */
+#text { margin: 4px -10px 0 0; padding-right: 10px; min-height: 0; overflow-y: auto; font-size: 13px; line-height: 18px; }
+/* Long lines are hard to read. Text drawn with characters keeps its lines: the
+   view has room for the 80 characters of an old FAQ. */
+#text div { max-width: 420px; min-height: 15px; white-space: pre-wrap; overflow-wrap: anywhere; }
+#text .mono { max-width: none; font-family: monospace; font-size: 12px; line-height: 15px; }
+#text .h1, #text .h2 { margin-top: 8px; font-weight: bold; font-size: 14px; color: #7cc4ff; }
+#text .h1 { font-size: 17px; line-height: 22px; }
+#text div:first-child { margin-top: 0; }
+</style>
+</head>
+<body>
+<div id="box">
+  <div id="head"><span id="name">Guides</span><span id="hint"></span></div>
+  <div id="nav"></div>
+  <div id="text"></div>
+</div>
+<script>
+var $ = function (id) { return document.getElementById(id); };
+var listed = '';  // the names in the list
+var open = '';    // the guide on screen
+var shown = '';   // and its text
+var tops = {};    // how far each guide was scrolled
+
+function el(tag, className, text) {
+  var e = document.createElement(tag);
+  e.className = className;
+  e.textContent = text;
+  return e;
+}
+
+// "Deadlock/Haze build.md" -> "Haze build"
+function title(name) {
+  return name.split('/').pop().replace(/\.\w+$/, '');
+}
+
+function list(names) {
+  $('nav').textContent = '';
+  names.forEach(function (name) {
+    var b = el('button', '', title(name));
+    b.title = name;
+    b.addEventListener('click', function () {
+      window.webkit.messageHandlers.guides.postMessage(name);
+    });
+    $('nav').appendChild(b);
+  });
+}
+
+// Everything goes in as text, so a guide cannot bring a script, a link or a
+// picture. Every second piece of a block is bold.
+function show(blocks) {
+  var all = document.createDocumentFragment();
+  blocks.forEach(function (block) {
+    var div = el('div', block[0], '');
+    block[1].forEach(function (piece, i) {
+      div.appendChild(el(i % 2 ? 'b' : 'span', '', piece));
+    });
+    all.appendChild(div);
+  });
+  $('text').textContent = '';
+  $('text').appendChild(all);
+}
+
+window.guides = {
+  update: function (data) {
+    document.body.className = data.left ? 'left' : '';
+    $('box').style.background = 'rgba(20, 20, 28, ' + ((data.pinned ? 0.6 : 0.88) * data.opacity) + ')';
+    $('name').textContent = title(data.current) || 'Guides';
+    $('hint').textContent = data.clickable || !data.current ? ''
+      : data.key + (data.names.length > 1 ? ' to scroll or switch' : ' to scroll');
+
+    var names = JSON.stringify(data.names);
+    if (names !== listed) {
+      listed = names;
+      list(data.names);
+    }
+    $('nav').hidden = !data.clickable || data.names.length < 2;
+    data.names.forEach(function (name, i) {
+      $('nav').children[i].setAttribute('aria-pressed', name === data.current);
+    });
+
+    // An unchanged guide stays as it is, and a changed one where it was.
+    var blocks = JSON.stringify(data.blocks);
+    if (data.current !== open || blocks !== shown) {
+      tops[open] = $('text').scrollTop;
+      open = data.current;
+      shown = blocks;
+      show(data.blocks);
+      $('text').scrollTop = tops[open] || 0;
+    }
+  }
+};
+</script>
+</body>
+</html>

@@ -5,6 +5,7 @@
 mod config;
 mod game;
 mod gear;
+mod guides;
 mod history;
 mod notes;
 mod sysinfo;
@@ -17,6 +18,7 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use ashpd::desktop::global_shortcuts::{GlobalShortcuts, NewShortcut, Shortcut};
+use config::HudPosition;
 use futures_util::StreamExt;
 use gtk4::{self as gtk, cairo, gdk, glib, prelude::*};
 use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
@@ -33,6 +35,10 @@ const NOTES_SHORTCUT_ID: &str = "notes";
 const NOTES_TRIGGER: &str = "SHIFT+F5";
 const TIMERS_SHORTCUT_ID: &str = "timers";
 const TIMERS_TRIGGER: &str = "SHIFT+F6";
+const GUIDES_SHORTCUT_ID: &str = "guides";
+const GUIDES_TRIGGER: &str = "SHIFT+F7";
+/// Between the panels and the edges of the screen.
+const MARGIN: i32 = 48;
 
 /// The native panel CSS with the HUD opacity from config folded into the
 /// background alphas (the HTML pages scale their box alpha the same way).
@@ -71,9 +77,8 @@ window.interactive {{ background: rgba(0, 0, 0, {}); }}
 
 /// Places the box with the cue and the panel inside the full-size window per
 /// the configured `[hud] position` (the window keeps all four edges anchored).
-fn apply_position(panel: &gtk::Box, position: config::HudPosition) {
-    use config::HudPosition::*;
-    const MARGIN: i32 = 48;
+fn apply_position(panel: &gtk::Box, position: HudPosition) {
+    use HudPosition::*;
     let (halign, valign, top, bottom, start, end) = match position {
         TopCenter => (gtk::Align::Center, gtk::Align::Start, MARGIN, 0, 0, 0),
         TopLeft => (gtk::Align::Start, gtk::Align::Start, MARGIN, 0, MARGIN, 0),
@@ -214,6 +219,8 @@ struct Overlay {
     notes_last: RefCell<Option<String>>,
     /// Timers panel (stopwatch and countdowns), loaded on first use.
     timers_page: Rc<web::Page>,
+    /// Guides panel beside the HUD, not inside `panel`; loaded on first use.
+    guides_page: Rc<web::Page>,
     /// Interactive: panel shown, dimmed, whole surface takes clicks and keys.
     interactive: Cell<bool>,
     /// Pinned: panel shown but still click-through (never takes clicks or keys).
@@ -232,6 +239,18 @@ struct Overlay {
     timers_store: RefCell<timers::Timers>,
     /// The timers shortcut as the user knows it, for the cue ("Shift+F6").
     timers_key: RefCell<String>,
+    /// Guides panel shown (own toggle, not persisted). Never takes input: in
+    /// interactive mode the mouse reaches it like everything else.
+    guides: Cell<bool>,
+    /// The guide picked in the panel, as the page names it.
+    guide: RefCell<String>,
+    /// The game whose guides show. It stays when the game is gone, so that a
+    /// missed scan does not close the guide somebody is reading.
+    guides_game: RefCell<String>,
+    /// The guides panel stands at the left edge, away from a HUD at the right.
+    guides_left: bool,
+    /// The interactive mode shortcut, for the hint in the guides panel.
+    interactive_key: RefCell<String>,
     /// HUD opacity from `[hud] opacity` (constant for the run).
     opacity: f64,
     /// Play history, updated on every detection and saved every 30 s.
@@ -242,13 +261,13 @@ impl Overlay {
     /// Derives everything from the flags: panel visible = interactive || pinned
     /// || stats || notes || timers; dimming + keyboard grab + full input region
     /// = interactive || notes || timers (the notes textarea and the form for a
-    /// new countdown must be typeable).
+    /// new countdown must be typeable). The guides show beside the panel.
     fn apply(&self) {
         let takes_input = self.takes_input();
         let pinned = self.pinned.get();
         let stats = self.stats.get();
         let notes = self.notes.get();
-        if takes_input || pinned || stats {
+        if takes_input || pinned || stats || self.guides.get() {
             self.refresh();
         }
         if takes_input {
@@ -275,6 +294,9 @@ impl Overlay {
         self.notes_view
             .set_visible(notes && self.notes_ready.get() && !self.notes_failed.get());
         self.timers_page.view.set_visible(self.timers_shown());
+        self.guides_page
+            .view
+            .set_visible(self.guides.get() && self.guides_page.ready());
         self.window.set_keyboard_mode(if takes_input {
             KeyboardMode::Exclusive
         } else {
@@ -288,8 +310,11 @@ impl Overlay {
     /// up, it would lie over the game for nothing, and GTK skips a frame with
     /// nothing to draw: the closed panel would stay visible and keep the input.
     fn update_window(&self) {
-        self.window
-            .set_visible(self.panel.get_visible() || self.cue.first_child().is_some());
+        self.window.set_visible(
+            self.panel.get_visible()
+                || self.guides_page.view.get_visible()
+                || self.cue.first_child().is_some(),
+        );
     }
 
     fn refresh(&self) {
@@ -372,6 +397,7 @@ impl Overlay {
         self.refresh_stats(detected.as_ref());
         self.refresh_notes();
         self.refresh_timers();
+        self.refresh_guides(detected.as_ref());
     }
 
     /// The mouse and keyboard belong to the overlay instead of the game.
@@ -389,9 +415,8 @@ impl Overlay {
         self.timers_page.ready() && (self.timers.get() || self.timers_store.borrow().in_use() > 0)
     }
 
-    /// Pushes the timers to their page. Unlike the other pages this is never
-    /// skipped as "no change": the clock in the push is what puts the digits
-    /// right after the PC slept, and the page changes its rows in place.
+    /// Pushes the timers to their page. The clock in the push is what puts the
+    /// digits right after the PC slept; the page changes its rows in place.
     fn refresh_timers(&self) {
         if !self.timers_shown() {
             return;
@@ -410,6 +435,30 @@ impl Overlay {
             opacity: self.opacity,
             pinned: self.pinned_hud(),
             save_ok: store.save_ok(),
+        });
+    }
+
+    /// Pushes the open guide and the names of the others to the guides page.
+    /// They are read anew every 2 s while the panel shows (a few ms for the
+    /// longest guide), so an edit shows by itself.
+    fn refresh_guides(&self, detected: Option<&game::Game>) {
+        if !self.guides.get() || !self.guides_page.ready() {
+            return;
+        }
+        if let Some(game) = detected {
+            self.guides_game.replace(game.name.clone());
+        }
+        self.guides_page.push(&web::GuidesData {
+            shown: guides::show(
+                &guides::root(),
+                &self.guides_game.borrow(),
+                &self.guide.borrow(),
+            ),
+            clickable: self.takes_input(),
+            key: self.interactive_key.borrow().clone(),
+            left: self.guides_left,
+            opacity: self.opacity,
+            pinned: self.pinned_hud(),
         });
     }
 
@@ -755,6 +804,7 @@ fn build(app: &gtk::Application) {
     notes_view.set_visible(false);
 
     let timers_page = web::new_timers_page();
+    let guides_page = web::new_guides_page();
 
     panel.append(&native);
     for view in [
@@ -771,8 +821,26 @@ fn build(app: &gtk::Application) {
     let stack = gtk::Box::new(gtk::Orientation::Vertical, 0);
     stack.append(&cue);
     stack.append(&panel);
-    apply_position(&stack, config::load_position());
-    window.set_child(Some(&stack));
+    let position = config::load_position();
+    apply_position(&stack, position);
+
+    // The guide stays up while the user plays, so it stands at the side of the
+    // screen instead of over its middle.
+    let guides_left = matches!(position, HudPosition::TopRight | HudPosition::BottomRight);
+    let guides_frame = web::framed(&guides_page.view);
+    guides_frame.set_halign(if guides_left {
+        gtk::Align::Start
+    } else {
+        gtk::Align::End
+    });
+    guides_frame.set_margin_top(MARGIN);
+    guides_frame.set_margin_bottom(MARGIN);
+    guides_frame.set_margin_start(MARGIN);
+    guides_frame.set_margin_end(MARGIN);
+    let screen = gtk::Overlay::new();
+    screen.set_child(Some(&stack));
+    screen.add_overlay(&guides_frame);
+    window.set_child(Some(&screen));
 
     let overlay = Rc::new(Overlay {
         window,
@@ -803,18 +871,24 @@ fn build(app: &gtk::Application) {
         notes_failed: Cell::new(false),
         notes_last: RefCell::new(None),
         timers_page,
+        guides_page,
         interactive: Cell::new(false),
         // A pinned HUD comes back after a restart.
         pinned: Cell::new(config::load_pinned()),
-        // The stats, notes and timers panels are in-memory toggles, not persisted.
+        // The other panels are in-memory toggles, not persisted.
         stats: Cell::new(false),
         notes: Cell::new(false),
         timers: Cell::new(false),
+        guides: Cell::new(false),
+        guide: RefCell::default(),
+        guides_game: RefCell::default(),
+        guides_left,
         opacity,
         history: RefCell::new(history::History::open_default()),
         notes_store: RefCell::new(notes::Notes::open_default()),
         timers_store: RefCell::new(timers::Timers::open_default()),
         timers_key: RefCell::new("Shift+F6".to_string()),
+        interactive_key: RefCell::new("Shift+F2".to_string()),
     });
 
     // The native box stays until the HTML page finished loading; if the web
@@ -983,6 +1057,20 @@ fn build(app: &gtk::Application) {
     };
     overlay.timers_page.connect(changed, button_pressed);
 
+    let o = overlay.clone();
+    let changed = move || {
+        if !o.guides_page.ready() {
+            o.guides.set(false);
+        }
+        o.apply();
+    };
+    let o = overlay.clone();
+    let picked = move |name: &str| {
+        o.guide.replace(name.to_string());
+        o.refresh();
+    };
+    overlay.guides_page.connect(changed, picked);
+
     // Persist the play history on shutdown, recording the running game first so
     // the time since the last 30 s poll is not lost.
     let o = overlay.clone();
@@ -1048,8 +1136,15 @@ fn build(app: &gtk::Application) {
 
     let o = overlay.clone();
     glib::timeout_add_seconds_local(2, move || {
-        if o.interactive.get() || o.pinned.get() || o.stats.get() || o.notes.get() || o.timers.get()
-        {
+        let flags = [
+            &o.interactive,
+            &o.pinned,
+            &o.stats,
+            &o.notes,
+            &o.timers,
+            &o.guides,
+        ];
+        if flags.iter().any(|flag| flag.get()) {
             o.refresh();
         }
         o.check_timers();
@@ -1157,9 +1252,25 @@ fn bind_shortcuts(app: &gtk::Application, o: Rc<Overlay>, failed: Rc<Cell<bool>>
                 o.apply();
                 o.focus_timers();
             }
+            GUIDES_SHORTCUT_ID => {
+                o.guides.set(!o.guides.get());
+                if o.guides.get() {
+                    // The folder is there for the user to find and fill.
+                    if let Err(e) = std::fs::create_dir_all(guides::root()) {
+                        eprintln!("glasspane: could not create the guides folder: {e}");
+                    }
+                    o.guides_page.load();
+                }
+                o.apply();
+            }
             _ => {}
         };
-        match listen_for_shortcut(dispatch, &o.timers_key).await {
+        let keys = |id: &str, key: &str| match id {
+            SHORTCUT_ID => drop(o.interactive_key.replace(key.to_string())),
+            TIMERS_SHORTCUT_ID => drop(o.timers_key.replace(key.to_string())),
+            _ => {}
+        };
+        match listen_for_shortcut(dispatch, keys).await {
             // e.g. the user cancelled the KDE shortcut dialog: keep running,
             // the pinned HUD still works and shortcuts can be approved later.
             Err(e) => {
@@ -1177,10 +1288,11 @@ fn bind_shortcuts(app: &gtk::Application, o: Rc<Overlay>, failed: Rc<Cell<bool>>
 }
 
 /// Binds the shortcuts and calls `on_shortcut` with the id of each one that is
-/// pressed. `timers_key` gets the key the user has set for the timers panel.
+/// pressed. `on_key` gets the key the user has set for the interactive mode
+/// and for the timers panel, now and whenever it changes.
 async fn listen_for_shortcut(
     on_shortcut: impl Fn(&str),
-    timers_key: &RefCell<String>,
+    on_key: impl Fn(&str, &str),
 ) -> ashpd::Result<&'static str> {
     // Host (non-Flatpak) apps must tell the portal who they are; KDE keys shortcuts by app ID.
     if let Err(e) = ashpd::register_host_app(APP_ID.parse()?).await {
@@ -1199,6 +1311,8 @@ async fn listen_for_shortcut(
             .preferred_trigger(NOTES_TRIGGER),
         NewShortcut::new(TIMERS_SHORTCUT_ID, "Show or hide the timers panel")
             .preferred_trigger(TIMERS_TRIGGER),
+        NewShortcut::new(GUIDES_SHORTCUT_ID, "Show or hide your guides")
+            .preferred_trigger(GUIDES_TRIGGER),
     ];
     // Subscribe before binding so a signal sent right after the bind is not missed.
     let mut activated = pin!(portal.receive_activated().await?.fuse());
@@ -1214,6 +1328,7 @@ async fn listen_for_shortcut(
         STATS_SHORTCUT_ID,
         NOTES_SHORTCUT_ID,
         TIMERS_SHORTCUT_ID,
+        GUIDES_SHORTCUT_ID,
     ] {
         // After "Cancel" in its dialog KDE still lists the shortcut, but
         // without a key, and it never asks again.
@@ -1223,12 +1338,14 @@ async fn listen_for_shortcut(
             );
         }
     }
-    let learn_key = |shortcuts: &[Shortcut]| {
-        if let Some(key) = key_of(shortcuts, TIMERS_SHORTCUT_ID) {
-            timers_key.replace(key.to_string());
+    let learn_keys = |shortcuts: &[Shortcut]| {
+        for id in [SHORTCUT_ID, TIMERS_SHORTCUT_ID] {
+            if let Some(key) = key_of(shortcuts, id) {
+                on_key(id, key);
+            }
         }
     };
-    learn_key(bound.shortcuts());
+    learn_keys(bound.shortcuts());
     // Returns why listening stopped: the portal closed the session, or the
     // activation stream ended (e.g. the D-Bus connection went away).
     loop {
@@ -1238,7 +1355,7 @@ async fn listen_for_shortcut(
                 None => return Ok("activation stream ended"),
             },
             // The user set another key in System Settings.
-            event = changed.select_next_some() => learn_key(event.shortcuts()),
+            event = changed.select_next_some() => learn_keys(event.shortcuts()),
             event = closed.next() => return Ok(match event {
                 Some(_) => "closed the session",
                 None => "session signal stream ended",
