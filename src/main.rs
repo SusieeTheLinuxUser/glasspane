@@ -815,7 +815,6 @@ fn build(app: &gtk::Application) {
         timers_store: RefCell::new(timers::Timers::open_default()),
         timers_key: RefCell::new("Shift+F6".to_string()),
     });
-    overlay.apply();
 
     // The native box stays until the HTML page finished loading; if the web
     // process dies or the load fails, the native box takes over for the run.
