@@ -9,11 +9,12 @@ use std::path::PathBuf;
 use gtk4::glib;
 use serde::{Deserialize, Serialize};
 
-use crate::game::format_elapsed;
 use crate::notes::Notes;
 
 /// Longest countdown the panel can add (99:59:59).
 const MAX_SECS: u32 = 99 * 3600 + 59 * 60 + 59;
+/// Longest name of a preset, in characters.
+const MAX_NAME: usize = 40;
 
 /// The presets shown until the user adds or removes one.
 const DEFAULTS: [(&str, u32); 3] = [("1 min", 60), ("5 min", 5 * 60), ("15 min", 15 * 60)];
@@ -220,6 +221,11 @@ impl Timers {
                 self.save_presets();
             }
             Action::Add { name, secs } => {
+                let name: String = name
+                    .chars()
+                    .filter(|c| !c.is_control())
+                    .take(MAX_NAME)
+                    .collect();
                 let name = name.trim();
                 if name.is_empty() || !(1..=MAX_SECS).contains(&secs) {
                     return;
@@ -234,29 +240,21 @@ impl Timers {
         self.timers.iter_mut().find(|t| t.id == id)
     }
 
-    /// Ends every countdown that is over at boot time `now` and returns one
-    /// line per countdown for the on-screen cue. Each end is reported once.
-    pub fn ring(&mut self, now: i64) -> Vec<String> {
-        let mut lines = Vec::new();
+    /// Ends every countdown that is over at boot time `now` and returns its
+    /// name and how long ago it ended in ms, for the on-screen cue (the PC may
+    /// have slept past the end). Each end is reported once.
+    pub fn ring(&mut self, now: i64) -> Vec<(String, i64)> {
+        let mut ended = Vec::new();
         for t in &mut self.timers {
-            let (Some(limit), Some(end)) = (t.limit, t.end()) else {
-                continue;
-            };
-            if end > now {
-                continue;
+            if let (Some(limit), Some(end)) = (t.limit, t.end())
+                && end <= now
+            {
+                t.counted = limit;
+                t.since = None;
+                ended.push((t.name.clone(), now - end));
             }
-            t.counted = limit;
-            t.since = None;
-            // It ended while the PC slept: say so, or "time's up" would sound
-            // like right now.
-            let late = (now - end) / 1000;
-            lines.push(if late < 60 {
-                format!("{}: time's up", t.name)
-            } else {
-                format!("{}: time's up ({} ago)", t.name, format_elapsed(late as u64))
-            });
         }
-        lines
+        ended
     }
 
     /// Boot time of the next countdown end; `None` while no countdown runs.
@@ -414,7 +412,7 @@ mod tests {
         t.act(Action::Start { id: 2 }, 0);
         assert_eq!(t.next_end(), Some(MIN), "the nearest end comes first");
         assert!(t.ring(MIN - 1).is_empty());
-        assert_eq!(t.ring(MIN), ["1 min: time's up"]);
+        assert_eq!(t.ring(MIN), [("1 min".to_string(), 0)]);
         assert!(t.ring(MIN).is_empty(), "each end is reported once");
         assert_eq!(state(&t, 1), State::Ended);
         assert_eq!(reads(&t, 1, 2 * MIN), 0, "it stays at zero until seen");
@@ -423,7 +421,7 @@ mod tests {
         t.act(Action::Start { id: 1 }, 2 * MIN);
         assert_eq!(reads(&t, 1, 2 * MIN), MIN);
         // Closing the panel clears what ended, and only that.
-        assert_eq!(t.ring(3 * MIN), ["1 min: time's up"]);
+        assert_eq!(t.ring(3 * MIN).len(), 1);
         t.clear_ended();
         assert_eq!(state(&t, 1), State::Idle);
         assert_eq!(state(&t, 2), State::Running);
@@ -441,8 +439,8 @@ mod tests {
         assert_eq!(
             t.ring(woke),
             [
-                "1 min: time's up (2h 13m ago)",
-                "5 min: time's up (2h 9m ago)"
+                ("1 min".to_string(), 2 * HOUR + 13 * MIN),
+                ("5 min".to_string(), 2 * HOUR + 9 * MIN)
             ]
         );
         assert_eq!(reads(&t, 0, woke), woke, "the stopwatch counts the sleep");
@@ -454,7 +452,7 @@ mod tests {
         let (mut t, dir) = timers("timers-late-pause");
         t.act(Action::Start { id: 1 }, 0);
         t.act(Action::Pause { id: 1 }, MIN);
-        assert_eq!(t.ring(MIN), ["1 min: time's up"]);
+        assert_eq!(t.ring(MIN).len(), 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -541,7 +539,7 @@ mod tests {
     #[test]
     fn unusable_presets_are_not_added() {
         let (mut t, dir) = timers("timers-bad-add");
-        for (name, secs) in [("  ", 60), ("zero", 0), ("huge", MAX_SECS + 1)] {
+        for (name, secs) in [(" \0\n", 60), ("zero", 0), ("huge", MAX_SECS + 1)] {
             t.act(
                 Action::Add {
                     name: name.to_string(),
@@ -552,6 +550,17 @@ mod tests {
         }
         assert_eq!(t.rows().len(), 1 + DEFAULTS.len());
         assert!(!dir.join("timers.json").exists());
+        // The page limits the name too, but this side decides.
+        t.act(
+            Action::Add {
+                name: format!("a\0b{}", "x".repeat(100)),
+                secs: 60,
+            },
+            0,
+        );
+        let rows = t.rows();
+        let name = &rows.last().unwrap().name;
+        assert!(name.starts_with("abx") && name.len() == MAX_NAME, "{name}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

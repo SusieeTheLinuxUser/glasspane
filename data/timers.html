@@ -23,7 +23,8 @@ body { font-family: system-ui, sans-serif; }
 }
 #head { display: flex; justify-content: space-between; gap: 12px; font-weight: bold; font-size: 14px; line-height: 18px; }
 #hint { font-weight: normal; opacity: 0.75; font-size: 12px; line-height: 18px; }
-#list { margin-top: 4px; flex: 1; min-height: 0; overflow-y: auto; }
+/* The scrollbar goes into the padding of #box, clear of the × buttons. */
+#list { margin: 4px -10px 0 0; padding-right: 10px; flex: 1; min-height: 0; overflow-y: auto; }
 .row { display: flex; align-items: center; gap: 6px; height: 28px; font-size: 13px; }
 .name { flex: 1; min-width: 0; opacity: 0.9; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .time { font-weight: bold; font-variant-numeric: tabular-nums; }
@@ -38,13 +39,14 @@ button, input {
   border-radius: 6px;
   background: rgba(255, 255, 255, 0.14);
   color: inherit;
+  color-scheme: dark;
   font: inherit;
   font-size: 12px;
 }
 button { padding: 0 8px; }
 button:enabled:hover { background: rgba(255, 255, 255, 0.28); }
 button:disabled { opacity: 0.35; }
-button:focus-visible, input:focus-visible { outline: 2px solid #7cc4ff; }
+button:focus-visible, input:focus-visible { outline: 2px solid #7cc4ff; outline-offset: -2px; }
 .go { width: 62px; }
 #form { display: flex; align-items: center; gap: 6px; height: 28px; margin: 6px 0 0; font-size: 12px; }
 #name { flex: 1; min-width: 0; padding: 0 8px; }
