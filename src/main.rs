@@ -95,6 +95,26 @@ fn apply_position(panel: &gtk::Box, position: HudPosition) {
     panel.set_margin_end(end);
 }
 
+/// Where the guides stand on a screen of this size: at the side, in the room
+/// the HUD leaves there. They must not reach over it, because a WebView takes
+/// the clicks on its transparent parts too.
+fn guides_area(width: i32, height: i32, hud: HudPosition) -> gdk::Rectangle {
+    use HudPosition::*;
+    const GAP: i32 = 10;
+    let free = width - web::HUD_WIDTH - 2 * MARGIN;
+    let room = match hud {
+        TopCenter | BottomCenter => free / 2,
+        TopLeft | TopRight | BottomLeft | BottomRight => free,
+    };
+    // 620: the 80 characters of an old FAQ.
+    let wide = (room - GAP).clamp(200, 620);
+    let x = match hud {
+        TopRight | BottomRight => MARGIN,
+        _ => width - MARGIN - wide,
+    };
+    gdk::Rectangle::new(x, MARGIN, wide, height - 2 * MARGIN)
+}
+
 fn main() -> glib::ExitCode {
     // `glasspane --status`: report detection, play totals and gear state and
     // exit before GTK starts, so scripts and panels can use it headless.
@@ -824,22 +844,13 @@ fn build(app: &gtk::Application) {
     let position = config::load_position();
     apply_position(&stack, position);
 
-    // The guide stays up while the user plays, so it stands at the side of the
-    // screen instead of over its middle.
     let guides_left = matches!(position, HudPosition::TopRight | HudPosition::BottomRight);
-    let guides_frame = web::framed(&guides_page.view);
-    guides_frame.set_halign(if guides_left {
-        gtk::Align::Start
-    } else {
-        gtk::Align::End
-    });
-    guides_frame.set_margin_top(MARGIN);
-    guides_frame.set_margin_bottom(MARGIN);
-    guides_frame.set_margin_start(MARGIN);
-    guides_frame.set_margin_end(MARGIN);
     let screen = gtk::Overlay::new();
     screen.set_child(Some(&stack));
-    screen.add_overlay(&guides_frame);
+    screen.add_overlay(&guides_page.view);
+    screen.connect_get_child_position(move |screen, _| {
+        Some(guides_area(screen.width(), screen.height(), position))
+    });
     window.set_child(Some(&screen));
 
     let overlay = Rc::new(Overlay {
@@ -1398,6 +1409,41 @@ mod tests {
         assert!(css.contains("rgba(0, 0, 0, 0.175)"));
         // The text color is untouched: only backgrounds fade.
         assert!(css.contains("color: #f2f2f7"));
+    }
+
+    #[test]
+    fn guides_stand_beside_the_hud() {
+        use HudPosition::*;
+        // 1080p at 150% and 125% scaling, 1440p at 150%, 1080p, 1440p.
+        for (width, height) in [
+            (1280, 720),
+            (1536, 864),
+            (1707, 960),
+            (1920, 1080),
+            (2560, 1440),
+        ] {
+            for position in [
+                TopLeft,
+                TopCenter,
+                TopRight,
+                BottomLeft,
+                BottomCenter,
+                BottomRight,
+            ] {
+                let hud = match position {
+                    TopLeft | BottomLeft => MARGIN,
+                    TopCenter | BottomCenter => (width - web::HUD_WIDTH) / 2,
+                    TopRight | BottomRight => width - MARGIN - web::HUD_WIDTH,
+                };
+                let hud = gdk::Rectangle::new(hud, 0, web::HUD_WIDTH, height);
+                let screen = gdk::Rectangle::new(0, 0, width, height);
+                let guides = guides_area(width, height, position);
+                assert!(guides.intersect(&hud).is_none(), "{width} {position:?}");
+                assert_eq!(guides.intersect(&screen), Some(guides));
+                assert!(guides.width() >= 340, "{width} {position:?}: too narrow");
+            }
+        }
+        assert_eq!(guides_area(1920, 1080, TopCenter).width(), 620);
     }
 
     #[test]

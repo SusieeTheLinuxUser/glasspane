@@ -70,9 +70,12 @@ pub fn icon_data_uri(path: &Path) -> Option<String> {
     ))
 }
 
+/// The widest box of the HUD, the info box.
+pub const HUD_WIDTH: i32 = 440;
+
 /// The HTML info box (data/panel.html).
 pub fn new_panel_view() -> webkit6::WebView {
-    new_view(include_str!("../data/panel.html"), 440, 110)
+    new_view(include_str!("../data/panel.html"), HUD_WIDTH, 110)
 }
 
 /// The gear panel (data/gear.html): Rig Hub's status rows under the info box.
@@ -294,13 +297,11 @@ pub struct GuidesData {
     pub pinned: bool,
 }
 
-/// The guides panel (data/guides.html), beside the HUD and as tall as the
-/// screen; the page draws a smaller box for a short guide. It posts the name
-/// of the guide that was picked from the list.
+/// The guides panel (data/guides.html). The window gives it the room beside
+/// the HUD, and the page draws a smaller box for a short guide. It posts the
+/// name of the guide that was picked from the list.
 pub fn new_guides_page() -> Rc<Page> {
-    let page = Page::new("guides", include_str!("../data/guides.html"));
-    page.view.set_size_request(620, -1);
-    page
+    Page::new("guides", include_str!("../data/guides.html"))
 }
 
 /// Height of the timers view with `rows` visible rows, matching

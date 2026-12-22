@@ -6,13 +6,13 @@
 <title>Glasspane guides panel</title>
 <style>
 html, body { background: transparent; margin: 0; height: 100%; overflow: hidden; }
-/* The view is as tall as the screen. The box takes what the guide needs of it,
-   at the edge of the screen. */
+/* The view is as tall as the screen, and as wide as the room beside the HUD.
+   The box takes what the guide needs of it, at the edge of the screen. */
 body { font-family: system-ui, sans-serif; display: flex; flex-direction: column; align-items: flex-end; }
 body.left { align-items: flex-start; }
 #box {
   box-sizing: border-box;
-  min-width: 340px;
+  min-width: min(340px, 100%);
   max-width: 100%;
   max-height: 100%;
   display: flex;

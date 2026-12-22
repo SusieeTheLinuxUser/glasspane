@@ -13,7 +13,8 @@ use serde::Serialize;
 
 /// How much of a guide is shown. Even the long classic FAQs are shorter.
 const MAX_BYTES: usize = 1024 * 1024;
-/// Folder entries looked at, so that a huge folder cannot stall the overlay.
+/// Folder entries looked at, and guides in the list, so that a huge folder
+/// cannot stall the overlay.
 const MAX_ENTRIES: usize = 5000;
 /// Headings, bold words and the like in one guide. Past this many its text
 /// goes on without them: 100,000 would keep the page busy for seconds.
@@ -80,6 +81,7 @@ fn list(root: &Path, game: &str) -> Vec<PathBuf> {
             .is_none_or(|name| name.as_encoded_bytes().starts_with(b"."));
         !hidden && (has_extension(path, "md") || has_extension(path, "txt"))
     });
+    found.truncate(MAX_ENTRIES);
     found
 }
 
@@ -146,7 +148,9 @@ fn markdown(text: &str) -> Vec<Block> {
     let mut pieces = 0;
     let mut code = false;
     for line in text.lines() {
-        if line.trim_start().starts_with("```") {
+        // "```like this```" on one line is text, not the start of a block.
+        let fence = line.trim_start();
+        if fence.starts_with("```") && !fence.trim_start_matches('`').contains('`') {
             code = !code;
             continue;
         }
@@ -324,7 +328,7 @@ mod tests {
         let blocks = markdown(
             "# Haze **build**\r\nBuy **Toxic Bullets** first.\n- then <b>this</b>\n\n\
              ## Late\n| item | cost |\n|---|---|\n```txt\n# not a heading **here**\n```\n\
-             #1 rule: rating ***** or 2 ** 3 ** 4\n####### seven\n**open",
+             #1 rule: rating ***** or 2 ** 3 ** 4\n####### seven\n```buy Toxic```\n**open",
         );
         let owned =
             |pieces: &[&str]| -> Vec<String> { pieces.iter().map(|p| p.to_string()).collect() };
@@ -343,7 +347,9 @@ mod tests {
                 ),
                 (
                     "",
-                    owned(&["#1 rule: rating ***** or 2 ** 3 ** 4\n####### seven\n**open"])
+                    owned(&[
+                        "#1 rule: rating ***** or 2 ** 3 ** 4\n####### seven\n```buy Toxic```\n**open"
+                    ])
                 ),
             ]
         );
