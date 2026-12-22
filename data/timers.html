@@ -1,0 +1,195 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
+<title>Glasspane timers panel</title>
+<style>
+html, body { background: transparent; margin: 0; height: 100%; overflow: hidden; }
+body { font-family: system-ui, sans-serif; }
+#box {
+  box-sizing: border-box;
+  width: 340px;
+  /* Center the 340px box in the view's full width, under the 440px info box. */
+  margin: 0 auto;
+  /* Fill the fixed-height view so #list can scroll past the 480px cap. */
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  background: rgba(20, 20, 28, 0.88);
+  color: #f2f2f7;
+  border-radius: 12px;
+  padding: 10px 14px;
+}
+#head { display: flex; justify-content: space-between; gap: 12px; font-weight: bold; font-size: 14px; line-height: 18px; }
+#hint { font-weight: normal; opacity: 0.75; font-size: 12px; line-height: 18px; }
+/* The scrollbar goes into the padding of #box, clear of the × buttons. */
+#list { margin: 4px -10px 0 0; padding-right: 10px; flex: 1; min-height: 0; overflow-y: auto; }
+.row { display: flex; align-items: center; gap: 6px; height: 28px; font-size: 13px; }
+.name { flex: 1; min-width: 0; opacity: 0.9; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.time { font-weight: bold; font-variant-numeric: tabular-nums; }
+.running .time { color: #7cc4ff; }
+.paused .time { opacity: 0.6; }
+.ended .name, .ended .time { color: #ffb84d; opacity: 1; }
+button, input {
+  box-sizing: border-box;
+  height: 22px;
+  margin: 0;
+  border: none;
+  border-radius: 6px;
+  background: rgba(255, 255, 255, 0.14);
+  color: inherit;
+  color-scheme: dark;
+  font: inherit;
+  font-size: 12px;
+}
+button { padding: 0 8px; }
+button:enabled:hover { background: rgba(255, 255, 255, 0.28); }
+button:disabled { opacity: 0.35; }
+button:focus-visible, input:focus-visible { outline: 2px solid #7cc4ff; outline-offset: -2px; }
+.go { width: 62px; }
+#form { display: flex; align-items: center; gap: 6px; height: 28px; margin: 6px 0 0; font-size: 12px; }
+#name { flex: 1; min-width: 0; padding: 0 8px; }
+#min, #sec { width: 48px; padding: 0 2px 0 8px; }
+/* On the HUD only the timers in use show, with nothing to click. */
+body.compact #head, body.compact #form, body.compact button, body.compact .idle { display: none; }
+body.compact #list { margin-top: 0; }
+body.compact .row { height: 22px; }
+</style>
+</head>
+<body>
+<div id="box">
+  <div id="head"><span>Timers</span><span id="hint"></span></div>
+  <div id="list"></div>
+  <form id="form" autocomplete="off">
+    <input id="name" type="text" maxlength="40" placeholder="New countdown" aria-label="Name">
+    <input id="min" type="number" min="0" max="5999" value="5" aria-label="Minutes"> min
+    <input id="sec" type="number" min="0" max="59" value="0" aria-label="Seconds"> s
+    <button id="add">Add</button>
+  </form>
+</div>
+<script>
+var $ = function (id) { return document.getElementById(id); };
+var LABELS = { idle: 'Start', running: 'Pause', paused: 'Resume', ended: 'Start' };
+var rows = {};        // by timer id: its elements and the last pushed data
+var skew = -Infinity; // Rust's clock (time since boot) minus this page's clock
+var pushed = 0;       // when Rust last pushed, on this page's clock
+var loop = 0;
+
+function send(message) {
+  window.webkit.messageHandlers.timers.postMessage(JSON.stringify(message));
+}
+
+function el(tag, className, text) {
+  var e = document.createElement(tag);
+  e.className = className;
+  e.textContent = text;
+  return e;
+}
+
+// Leaves the page alone when nothing changed.
+function put(e, text) {
+  if (e.textContent !== text) {
+    e.textContent = text;
+  }
+}
+
+// 65 -> "1:05", 3665 -> "1:01:05"
+function clock(secs) {
+  var two = function (n) { return (n < 10 ? '0' : '') + n; };
+  var h = Math.floor(secs / 3600);
+  var m = Math.floor(secs / 60) % 60;
+  return (h ? h + ':' + two(m) : m) + ':' + two(secs % 60);
+}
+
+// The digits are worked out here: a running timer only says at which moment
+// it reads zero, so Rust does not have to push every second. A countdown
+// rounds up (0:00 means it is over), the stopwatch rounds down.
+function draw() {
+  var now = performance.now() + skew;
+  Object.values(rows).forEach(function (r) {
+    var d = r.data;
+    var ms = d.zero === null ? d.ms : Math.max(0, d.down ? d.zero - now : now - d.zero);
+    put(r.time, clock(d.down ? Math.ceil(ms / 1000) : Math.floor(ms / 1000)));
+  });
+}
+
+// Goes on only while a timer runs and Rust keeps pushing (every 2 s while the
+// panel shows), so a hidden page does no work.
+function tick() {
+  draw();
+  var running = Object.values(rows).some(function (r) { return r.data.zero !== null; });
+  loop = running && performance.now() - pushed < 3000 ? setTimeout(tick, 200) : 0;
+}
+
+function newRow(d) {
+  var r = { row: el('div', '', ''), name: el('span', 'name', d.name), time: el('span', 'time', '') };
+  function button(className, label, op) {
+    var b = el('button', className, label);
+    b.addEventListener('click', function (e) {
+      // The second half of a double click would undo the first.
+      if (e.detail < 2) {
+        send({ op: op || (r.data.state === 'running' ? 'pause' : 'start'), id: d.id });
+      }
+    });
+    return b;
+  }
+  r.go = button('go', '', '');
+  r.reset = button('', 'Reset', 'reset');
+  r.remove = button('', '×', 'remove');
+  r.name.title = d.name;
+  r.remove.setAttribute('aria-label', 'Remove');
+  r.remove.style.visibility = d.down ? '' : 'hidden';
+  r.row.append(r.name, r.time, r.go, r.reset, r.remove);
+  $('list').appendChild(r.row);
+  return r;
+}
+
+window.timers = {
+  update: function (data) {
+    pushed = performance.now();
+    // A late push makes the difference too small, and sleep (this clock may
+    // stand still then) makes it grow, so the largest one is right.
+    skew = Math.max(skew, data.now - pushed);
+    // Rows are changed in place, never rebuilt: a push between mouse down and
+    // mouse up must not swallow the click.
+    var gone = Object.assign({}, rows);
+    data.rows.forEach(function (d) {
+      var r = rows[d.id] = rows[d.id] || newRow(d);
+      delete gone[d.id];
+      r.data = d;
+      r.row.className = 'row ' + d.state;
+      put(r.go, LABELS[d.state]);
+      r.reset.disabled = d.state === 'idle';
+      r.remove.disabled = d.state !== 'idle';
+    });
+    Object.keys(gone).forEach(function (id) {
+      rows[id].row.remove();
+      delete rows[id];
+    });
+    put($('hint'), data.save_ok ? 'saved automatically' : 'not saving');
+    document.body.className = data.compact ? 'compact' : '';
+    $('box').style.background = 'rgba(20, 20, 28, ' + ((data.pinned ? 0.6 : 0.88) * data.opacity) + ')';
+    clearTimeout(loop);
+    tick();
+  }
+};
+
+function typedSecs() {
+  return ($('min').valueAsNumber || 0) * 60 + ($('sec').valueAsNumber || 0);
+}
+
+$('form').addEventListener('input', function () {
+  $('add').disabled = !$('form').checkValidity() || typedSecs() < 1;
+});
+
+$('form').addEventListener('submit', function (e) {
+  e.preventDefault();
+  var secs = typedSecs();
+  var length = secs % 60 ? clock(secs) : secs / 60 + ' min';
+  send({ op: 'add', name: $('name').value.trim() || length, secs: secs });
+  $('name').value = '';
+});
+</script>
+</body>
+</html>

@@ -1,11 +1,13 @@
 //! The HTML panels: the data pushed to each page and the WebViews hosting them.
 
+use std::cell::Cell;
 use std::path::Path;
+use std::rc::Rc;
 
-use gtk4::{gdk, glib, prelude::*};
+use gtk4::{gdk, gio, glib, prelude::*};
 use webkit6::prelude::*;
 
-use crate::{game, history};
+use crate::{game, history, timers};
 
 /// One refresh of the info box, serialized to the panel page as JSON.
 #[derive(serde::Serialize)]
@@ -253,6 +255,43 @@ pub fn new_notes_view() -> webkit6::WebView {
     view
 }
 
+/// One refresh of the timers panel, serialized to the timers page as JSON.
+#[derive(serde::Serialize)]
+pub struct TimersData {
+    /// `timers::now_ms()`: the page works out the digits of a running timer
+    /// from this and `Row::zero`.
+    pub now: i64,
+    pub rows: Vec<timers::Row>,
+    /// The panel itself is closed: show only the timers in use, nothing to
+    /// click.
+    pub compact: bool,
+    /// HUD opacity from config; the page scales its box background alpha.
+    pub opacity: f64,
+    pub pinned: bool,
+    /// false: changed presets do not reach the file, and the page says so.
+    pub save_ok: bool,
+}
+
+/// The timers panel (data/timers.html): stopwatch and countdowns, right under
+/// the info box. It posts button presses as JSON (see `timers::Action`).
+pub fn new_timers_page() -> Rc<Page> {
+    Page::new("timers", include_str!("../data/timers.html"))
+}
+
+/// Height of the timers view with `rows` visible rows, matching
+/// data/timers.html's CSS: 20 px padding, then either 22 px per row (compact)
+/// or 22 px of header, 28 px per row and 34 px of form. Capped so a long list
+/// cannot cover the screen; timers.html scrolls what does not fit.
+pub fn timers_view_height(compact: bool, rows: usize) -> i32 {
+    const MAX: i32 = 480;
+    let rows = rows as i32;
+    if compact {
+        (20 + rows * 22).min(MAX)
+    } else {
+        (20 + 22 + rows * 28 + 34).min(MAX)
+    }
+}
+
 /// Height of the stats view for a payload, matching data/stats.html's CSS
 /// (sections render as Play time, then System, then Recent sessions):
 /// 20 px padding + 18 px header + 4 px list margin, then 20 px per section
@@ -279,9 +318,127 @@ pub fn stats_view_height(games: usize, system: usize, recent: usize, empty: bool
     (PAD_HEAD_MARGIN + body).min(MAX)
 }
 
+/// A panel page that loads when its panel is opened for the first time: a
+/// loaded page costs a web process (about 45 MB), so a panel nobody opens
+/// costs nothing. If that process dies, the next opening loads the page again.
+pub struct Page {
+    pub view: webkit6::WebView,
+    /// The page's object on `window`, and the message handler it posts to.
+    name: &'static str,
+    html: &'static str,
+    state: Cell<PageState>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum PageState {
+    Unloaded,
+    Loading,
+    Ready,
+}
+
+impl Page {
+    fn new(name: &'static str, html: &'static str) -> Rc<Page> {
+        let view = blank_view();
+        view.set_visible(false);
+        Rc::new(Page {
+            view,
+            name,
+            html,
+            state: Cell::new(PageState::Unloaded),
+        })
+    }
+
+    /// Starts loading the page, unless that has happened already.
+    pub fn load(&self) {
+        if self.state.get() == PageState::Unloaded {
+            self.state.set(PageState::Loading);
+            self.view.load_html(self.html, None);
+        }
+    }
+
+    pub fn ready(&self) -> bool {
+        self.state.get() == PageState::Ready
+    }
+
+    /// Calls `window.<name>.update(data)` on the page, if it is loaded.
+    pub fn push(&self, data: &impl serde::Serialize) {
+        if self.ready() {
+            self.view.evaluate_javascript(
+                &page_script(self.name, data),
+                None,
+                None,
+                None::<&gio::Cancellable>,
+                |_| {},
+            );
+        }
+    }
+
+    /// `changed` runs when the page became ready and when it was lost,
+    /// `message` for every text the page posts.
+    pub fn connect(
+        self: &Rc<Self>,
+        changed: impl Fn() + 'static,
+        message: impl Fn(&str) + 'static,
+    ) {
+        let changed = Rc::new(changed);
+        let (page, notify) = (self.clone(), changed.clone());
+        self.view.connect_load_changed(move |_, event| {
+            // WebKit reports Finished after a failed load too, but by then the
+            // page is Unloaded again.
+            if event == webkit6::LoadEvent::Finished && page.state.get() == PageState::Loading {
+                page.state.set(PageState::Ready);
+                notify();
+            }
+        });
+        let page = self.clone();
+        let lost = Rc::new(move |why: String| {
+            eprintln!(
+                "glasspane: the {} panel closed, its page failed: {why}",
+                page.name
+            );
+            page.state.set(PageState::Unloaded);
+            changed();
+        });
+        let failed = lost.clone();
+        self.view.connect_load_failed(move |_, _, uri, err| {
+            failed(format!("{uri}: {err}"));
+            true
+        });
+        self.view.connect_web_process_terminated(move |_, reason| {
+            lost(format!("web process terminated ({reason:?})"));
+        });
+        if let Some(ucm) = self.view.user_content_manager() {
+            if !ucm.register_script_message_handler(self.name, None) {
+                eprintln!(
+                    "glasspane: could not register the {} script message handler",
+                    self.name
+                );
+            }
+            ucm.connect_script_message_received(Some(self.name), move |_, value| {
+                message(&value.to_str())
+            });
+        }
+    }
+}
+
+/// JS snippet that pushes `data` into `window.<name>.update` on a `Page`.
+fn page_script(name: &str, data: &impl serde::Serialize) -> String {
+    let json = serde_json::to_string(data).expect("page data serializes");
+    format!("window.{name}.update({json});")
+}
+
+/// A WebView for a panel page that is loaded right away.
+fn new_view(html: &str, width: i32, height: i32) -> webkit6::WebView {
+    let view = blank_view();
+    view.load_html(html, None);
+    // ponytail: fixed size; measure document height via JS if panels grow.
+    view.set_size_request(width, height);
+    view
+}
+
 /// The WebView hosting a panel page. Ephemeral network session, transparent
 /// background, and the page may never navigate anywhere but its initial load.
-fn new_view(html: &str, width: i32, height: i32) -> webkit6::WebView {
+fn blank_view() -> webkit6::WebView {
     let settings = webkit6::Settings::new();
     settings.set_enable_javascript(true);
     settings.set_enable_developer_extras(false);
@@ -333,11 +490,23 @@ fn new_view(html: &str, width: i32, height: i32) -> webkit6::WebView {
         // Nothing useful left (only separators, or nothing): show no menu.
         menu.items().iter().all(|item| item.is_separator())
     });
-
-    view.load_html(html, None);
-    // ponytail: fixed size; measure document height via JS if panels grow.
-    view.set_size_request(width, height);
     view
+}
+
+/// What to put into the window for a panel page: the view, held at the size
+/// it was given with `set_size_request`. On its own a WebView also asks for
+/// the size of its page, which is never smaller than the view already is: it
+/// came up as big as the window and never shrank again. An `Overlay` does not
+/// count what its overlay child asks for.
+pub fn framed(view: &webkit6::WebView) -> gtk4::Overlay {
+    let frame = gtk4::Overlay::new();
+    frame.add_overlay(view);
+    for property in ["visible", "width-request", "height-request"] {
+        view.bind_property(property, &frame, property)
+            .sync_create()
+            .build();
+    }
+    frame
 }
 
 /// Context-menu actions that navigate or reload the page; a panel page must
@@ -789,5 +958,118 @@ mod tests {
         let html = include_str!("../data/notes.html");
         assert!(NOTES_BLUR_SCRIPT.contains("window.notes.blur()"));
         assert!(html.contains("blur: function () {\n    ta.blur();"));
+    }
+
+    #[test]
+    fn timers_html_is_self_contained() {
+        let html = include_str!("../data/timers.html");
+        assert!(html.contains(
+            "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'\">"
+        ));
+        assert!(!html.contains("http://"));
+        assert!(!html.contains("https://"));
+        assert!(!html.contains("innerHTML"));
+        assert!(html.contains("messageHandlers.timers"));
+        assert!(html.contains("data.save_ok"));
+        assert!(html.contains("data.opacity"));
+        // Rows past the view's height cap scroll inside #list.
+        assert!(html.contains("overflow-y: auto"));
+    }
+
+    #[test]
+    fn timers_view_height_matches_css() {
+        // The HUD: 20 px padding + 22 px per timer in use.
+        assert_eq!(timers_view_height(true, 2), 64);
+        // The panel: padding + 22 px header + 4 rows of 28 px + 34 px form.
+        assert_eq!(timers_view_height(false, 4), 188);
+        // capped, not unbounded
+        assert_eq!(timers_view_height(true, 1000), 480);
+        assert_eq!(timers_view_height(false, 1000), 480);
+    }
+
+    /// Runs the real page script on a stand-in for the page, with a clock the
+    /// test sets, and reads the digits it shows.
+    #[test]
+    fn timers_page_works_out_the_digits() {
+        let html = include_str!("../data/timers.html");
+        let (_, script) = html.split_once("<script>").unwrap();
+        let (script, _) = script.split_once("</script>").unwrap();
+        let page = webkit6::javascriptcore::Context::new();
+        page.evaluate(
+            "var window = globalThis, now = 0, nodes = {};
+            var performance = { now: function () { return now; } };
+            function setTimeout() { return 1; }
+            function clearTimeout() {}
+            function node() {
+              var nothing = function () {};
+              return { style: {}, addEventListener: nothing, setAttribute: nothing,
+                       append: nothing, appendChild: nothing, remove: nothing };
+            }
+            var document = { body: node(), createElement: node, getElementById: function (id) {
+              return nodes[id] = nodes[id] || node();
+            } };",
+        );
+        page.evaluate(script);
+        // One push at boot time `boot`, run by the page at its own time `at`.
+        let push = |boot: i64, at: i64, rows: Vec<timers::Row>| {
+            page.evaluate(&format!("now = {at};"));
+            page.evaluate(&page_script(
+                "timers",
+                &TimersData {
+                    now: boot,
+                    rows,
+                    compact: false,
+                    opacity: 1.0,
+                    pinned: false,
+                    save_ok: true,
+                },
+            ));
+            assert!(page.exception().is_none(), "{:?}", page.exception());
+        };
+        let digits = |id: u32, at: i64| {
+            let js = format!("now = {at}; draw(); rows[{id}].time.textContent");
+            page.evaluate(&js).unwrap().to_str().to_string()
+        };
+        let row = |id: u32, state: timers::State, ms: i64, zero: Option<i64>| timers::Row {
+            id,
+            name: "</script> \"Boss\" \\".to_string(),
+            down: id != 0,
+            state,
+            ms,
+            zero,
+        };
+        use timers::State::*;
+        // The PC is up for 900 s, the page for 1 s: a countdown with 5 minutes
+        // left, one that is over, a paused one, and the stopwatch at 1:01:05.
+        let rows = || {
+            vec![
+                row(0, Running, 0, Some(900_000 - 3_665_000)),
+                row(1, Running, 0, Some(900_000 + 300_000)),
+                row(2, Ended, 0, None),
+                row(3, Paused, 61_000, None),
+            ]
+        };
+        push(900_000, 1000, rows());
+        for (id, text) in [(0, "1:01:05"), (1, "5:00"), (2, "0:00"), (3, "1:01")] {
+            assert_eq!(digits(id, 1000), text, "timer {id}");
+        }
+        // The page counts on by itself: a countdown rounds up, so that 0:00
+        // means it is over, and the stopwatch rounds down.
+        assert_eq!(digits(1, 1999), "5:00");
+        assert_eq!(digits(1, 2000), "4:59");
+        assert_eq!(digits(0, 1999), "1:01:05");
+        assert_eq!(digits(0, 2000), "1:01:06");
+        assert_eq!(digits(1, 301_000 - 1), "0:01");
+        assert_eq!(digits(1, 400_000), "0:00");
+        // The page got this push half a second late: nothing jumps back.
+        push(901_000, 2500, rows());
+        assert_eq!(digits(1, 2500), "4:59");
+        // The PC sleeps for two minutes. The page's clock stood still.
+        push(1_022_500, 3500, rows());
+        assert_eq!(digits(1, 3500), "2:58");
+        assert_eq!(
+            page.evaluate("rows[1].name.textContent").unwrap().to_str(),
+            "</script> \"Boss\" \\"
+        );
     }
 }
