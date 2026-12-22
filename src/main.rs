@@ -518,7 +518,8 @@ impl Overlay {
                 label.set_justify(gtk::Justification::Center);
                 label.set_wrap(true);
                 label.set_wrap_mode(gtk::pango::WrapMode::WordChar);
-                label.set_max_width_chars(36);
+                // Narrow enough for web::HUD_WIDTH, to stay clear of the guides.
+                label.set_max_width_chars(26);
                 label.add_css_class("cue");
                 self.cue.append(&label);
             }
