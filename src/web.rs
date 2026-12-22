@@ -1,13 +1,13 @@
 //! The HTML panels: the data pushed to each page and the WebViews hosting them.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::path::Path;
 use std::rc::Rc;
 
 use gtk4::{gdk, gio, glib, prelude::*};
 use webkit6::prelude::*;
 
-use crate::{game, history, timers};
+use crate::{game, guides, history, timers};
 
 /// One refresh of the info box, serialized to the panel page as JSON.
 #[derive(serde::Serialize)]
@@ -70,9 +70,12 @@ pub fn icon_data_uri(path: &Path) -> Option<String> {
     ))
 }
 
+/// The widest box of the HUD, the info box.
+pub const HUD_WIDTH: i32 = 440;
+
 /// The HTML info box (data/panel.html).
 pub fn new_panel_view() -> webkit6::WebView {
-    new_view(include_str!("../data/panel.html"), 440, 110)
+    new_view(include_str!("../data/panel.html"), HUD_WIDTH, 110)
 }
 
 /// The gear panel (data/gear.html): Rig Hub's status rows under the info box.
@@ -278,6 +281,29 @@ pub fn new_timers_page() -> Rc<Page> {
     Page::new("timers", include_str!("../data/timers.html"))
 }
 
+/// One refresh of the guides panel, serialized to the guides page as JSON.
+#[derive(serde::Serialize)]
+pub struct GuidesData {
+    #[serde(flatten)]
+    pub shown: guides::Shown,
+    /// The overlay has the mouse, so there is a list to click in.
+    pub clickable: bool,
+    /// The key that gives it the mouse ("Shift+F2"), for the hint.
+    pub key: String,
+    /// The panel stands at the left edge of the screen, not at the right one.
+    pub left: bool,
+    /// HUD opacity from config; the page scales its box background alpha.
+    pub opacity: f64,
+    pub pinned: bool,
+}
+
+/// The guides panel (data/guides.html). The window gives it the room beside
+/// the HUD, and the page draws a smaller box for a short guide. It posts the
+/// name of the guide that was picked from the list.
+pub fn new_guides_page() -> Rc<Page> {
+    Page::new("guides", include_str!("../data/guides.html"))
+}
+
 /// Height of the timers view with `rows` visible rows, matching
 /// data/timers.html's CSS: 20 px padding, then either 22 px per row (compact)
 /// or 22 px of header, 28 px per row and 34 px of form. Capped so a long list
@@ -327,6 +353,8 @@ pub struct Page {
     name: &'static str,
     html: &'static str,
     state: Cell<PageState>,
+    /// The last script pushed, to skip no-change pushes.
+    last: RefCell<String>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -345,6 +373,7 @@ impl Page {
             name,
             html,
             state: Cell::new(PageState::Unloaded),
+            last: RefCell::default(),
         })
     }
 
@@ -352,6 +381,7 @@ impl Page {
     pub fn load(&self) {
         if self.state.get() == PageState::Unloaded {
             self.state.set(PageState::Loading);
+            self.last.take();
             self.view.load_html(self.html, None);
         }
     }
@@ -360,16 +390,14 @@ impl Page {
         self.state.get() == PageState::Ready
     }
 
-    /// Calls `window.<name>.update(data)` on the page, if it is loaded.
+    /// Calls `window.<name>.update(data)` on the page, if it is loaded and the
+    /// data is not what it already shows.
     pub fn push(&self, data: &impl serde::Serialize) {
-        if self.ready() {
-            self.view.evaluate_javascript(
-                &page_script(self.name, data),
-                None,
-                None,
-                None::<&gio::Cancellable>,
-                |_| {},
-            );
+        let script = page_script(self.name, data);
+        if self.ready() && *self.last.borrow() != script {
+            self.view
+                .evaluate_javascript(&script, None, None, None::<&gio::Cancellable>, |_| {});
+            self.last.replace(script);
         }
     }
 
@@ -987,29 +1015,39 @@ mod tests {
         assert_eq!(timers_view_height(false, 1000), 480);
     }
 
-    /// Runs the real page script on a stand-in for the page, with a clock the
-    /// test sets, and reads the digits it shows.
-    #[test]
-    fn timers_page_works_out_the_digits() {
-        let html = include_str!("../data/timers.html");
+    /// Runs the real script of a page on a stand-in for the page: elements that
+    /// only remember what they get, and a clock the test sets.
+    fn run_page(html: &str) -> webkit6::javascriptcore::Context {
         let (_, script) = html.split_once("<script>").unwrap();
         let (script, _) = script.split_once("</script>").unwrap();
         let page = webkit6::javascriptcore::Context::new();
         page.evaluate(
-            "var window = globalThis, now = 0, nodes = {};
+            "var window = globalThis, now = 0, nodes = {}, posted = [];
             var performance = { now: function () { return now; } };
             function setTimeout() { return 1; }
             function clearTimeout() {}
-            function node() {
-              var nothing = function () {};
-              return { style: {}, addEventListener: nothing, setAttribute: nothing,
-                       append: nothing, appendChild: nothing, remove: nothing };
+            var webkit = { messageHandlers: { guides: {
+              postMessage: function (text) { posted.push(text); } } } };
+            function node(tag) {
+              var text = '', n = { tag: tag, style: {}, children: [], remove: function () {} };
+              n.append = n.appendChild = function (child) { n.children.push(child); };
+              n.addEventListener = n.setAttribute = function (name, value) { n[name] = value; };
+              Object.defineProperty(n, 'textContent', {
+                get: function () { return text; },
+                set: function (t) { text = t; n.children = []; n.scrollTop = 0; } });
+              return n;
             }
-            var document = { body: node(), createElement: node, getElementById: function (id) {
-              return nodes[id] = nodes[id] || node();
-            } };",
+            var document = { body: node(), createElement: node, createDocumentFragment: node,
+              getElementById: function (id) { return nodes[id] = nodes[id] || node(); } };",
         );
         page.evaluate(script);
+        assert!(page.exception().is_none(), "{:?}", page.exception());
+        page
+    }
+
+    #[test]
+    fn timers_page_works_out_the_digits() {
+        let page = run_page(include_str!("../data/timers.html"));
         // One push at boot time `boot`, run by the page at its own time `at`.
         let push = |boot: i64, at: i64, rows: Vec<timers::Row>| {
             page.evaluate(&format!("now = {at};"));
@@ -1071,5 +1109,82 @@ mod tests {
             page.evaluate("rows[1].name.textContent").unwrap().to_str(),
             "</script> \"Boss\" \\"
         );
+    }
+
+    #[test]
+    fn guides_html_is_self_contained() {
+        let html = include_str!("../data/guides.html");
+        assert!(html.contains(
+            "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'\">"
+        ));
+        assert!(!html.contains("http://"));
+        assert!(!html.contains("https://"));
+        // A guide must never become part of the page.
+        for way_in in [
+            "innerHTML",
+            "outerHTML",
+            "insertAdjacentHTML",
+            "document.write",
+        ] {
+            assert!(!html.contains(way_in), "{way_in}");
+        }
+        assert!(html.contains("data.opacity"));
+    }
+
+    #[test]
+    fn guides_page_shows_plain_text_and_keeps_its_place() {
+        let page = run_page(include_str!("../data/guides.html"));
+        let js = |script: &str| {
+            let value = page.evaluate(script).unwrap().to_str().to_string();
+            assert!(page.exception().is_none(), "{:?}", page.exception());
+            value
+        };
+        let push = |current: &str, text: &str, clickable: bool| {
+            let owned =
+                |list: &[&str]| -> Vec<String> { list.iter().map(|s| s.to_string()).collect() };
+            js(&page_script(
+                "guides",
+                &GuidesData {
+                    shown: guides::Shown {
+                        names: owned(&["Deadlock/Haze v1.2.md", "tips.md"]),
+                        current: current.to_string(),
+                        blocks: vec![("h1", owned(&["Haze"])), ("", owned(&["Buy ", text, "."]))],
+                    },
+                    clickable,
+                    key: "Shift+F2".to_string(),
+                    left: false,
+                    opacity: 1.0,
+                    pinned: false,
+                },
+            ));
+        };
+        let on_page = "JSON.stringify(nodes.text.children[0].children.map(function (div) {
+            return [div.tag, div.className, div.children.map(function (piece) {
+              return [piece.tag, piece.textContent]; })]; }))";
+        let hostile = "</script><img src=x onerror=alert(1)> \\u003c \"'";
+        push("Deadlock/Haze v1.2.md", hostile, false);
+        let expected = serde_json::json!([
+            ["div", "h1", [["span", "Haze"]]],
+            ["div", "", [["span", "Buy "], ["b", hostile], ["span", "."]]],
+        ]);
+        assert_eq!(js(on_page), expected.to_string());
+        assert_eq!(js("nodes.name.textContent"), "Haze v1.2");
+        assert_eq!(js("nodes.hint.textContent"), "Shift+F2 to scroll or switch");
+        assert_eq!(js("nodes.nav.hidden"), "true");
+
+        // With the mouse there is a list, and a click asks Rust for the guide.
+        push("Deadlock/Haze v1.2.md", hostile, true);
+        assert_eq!(js("nodes.nav.hidden + nodes.hint.textContent"), "false");
+        js("nodes.nav.children[1].click()");
+        assert_eq!(js("posted.join()"), "tips.md");
+
+        // Each guide keeps its place, also when its file changes.
+        js("nodes.text.scrollTop = 500");
+        push("Deadlock/Haze v1.2.md", "Toxic Bullets", true);
+        assert_eq!(js("nodes.text.scrollTop"), "500");
+        push("tips.md", "", true);
+        assert_eq!(js("nodes.text.scrollTop"), "0");
+        push("Deadlock/Haze v1.2.md", "Toxic Bullets", true);
+        assert_eq!(js("nodes.text.scrollTop"), "500");
     }
 }
