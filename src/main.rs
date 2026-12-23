@@ -1332,8 +1332,14 @@ async fn listen_for_shortcut(
     let mut closed = pin!(session.receive_closed().await?.fuse());
     let bound = portal
         .bind_shortcuts(&session, &shortcuts, None, Default::default())
-        .await?
-        .response()?;
+        .await
+        .and_then(|request| request.response());
+    if bound.is_err() {
+        // KDE reports a key press to every open session. Next to the one of a
+        // retry, this one would make a panel open and close at once.
+        let _ = session.close().await;
+    }
+    let bound = bound?;
     for id in [
         SHORTCUT_ID,
         PIN_SHORTCUT_ID,
