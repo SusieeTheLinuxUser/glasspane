@@ -38,7 +38,7 @@ They come from the XDG GlobalShortcuts portal (`ashpd`, on the GLib main loop).
 - Each new shortcut makes KDE ask the user once more. After "Cancel" the portal still lists the shortcut, but without a key. That counts as not bound and is logged.
 - If the bind itself fails, Glasspane keeps running, and launching it again retries. A second launch never makes a second overlay.
 - If the portal closes the session, Glasspane logs it and quits, rather than run on with dead hotkeys.
-- "Time's up" and the hint in the guides name the key the user has set, also after a change in System Settings while Glasspane runs.
+- "Time's up" and the hint in the guides name the key the user has set, also after a change in System Settings while Glasspane runs. A "time's up" that already shows keeps the old name. A shortcut without a key is still called by its last one, at first the default.
 
 ## Every 2 and 30 seconds
 
