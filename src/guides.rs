@@ -204,10 +204,11 @@ fn bold(line: &str) -> Vec<&str> {
 
 /// What the panel says while there are no guides.
 fn how_to_add(root: &Path, game: &str) -> String {
-    // No user name on a stream.
+    // No user name on a stream. Only XDG_DATA_HOME moves the folder out of the
+    // home folder.
     let root = match root.strip_prefix(glib::home_dir()) {
         Ok(rest) => format!("~/{}", rest.display()),
-        Err(_) => root.display().to_string(),
+        Err(_) => "$XDG_DATA_HOME/glasspane/guides".to_string(),
     };
     let mut text = format!("No guides yet. Put your .md or .txt files into\n{root}");
     if !key(game).is_empty() {
@@ -405,7 +406,16 @@ mod tests {
         assert_eq!(text(&show(&root, ".hack//G.U.", "")), "found");
         // No game, or a folder that is not there yet: no crash.
         let missing = show(&root.join("missing"), "", "");
-        assert!(text(&missing).ends_with("/missing"));
+        assert!(text(&missing).starts_with("No guides yet"));
         remove(&root);
+    }
+
+    #[test]
+    fn the_hint_shows_no_user_name() {
+        let home = glib::home_dir().join(".local/share/glasspane/guides");
+        assert!(how_to_add(&home, "").ends_with("\n~/.local/share/glasspane/guides"));
+        let other = how_to_add(Path::new("/mnt/alice/glasspane/guides"), "Deadlock");
+        assert!(!other.contains("alice"), "{other}");
+        assert!(other.ends_with("\n$XDG_DATA_HOME/glasspane/guides/Deadlock"));
     }
 }

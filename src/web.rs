@@ -288,7 +288,7 @@ pub struct GuidesData {
     pub shown: guides::Shown,
     /// The overlay has the mouse, so there is a list to click in.
     pub clickable: bool,
-    /// The key that gives it the mouse ("Shift+F2"), for the hint.
+    /// The key that gives it the mouse ("Shift+F2"), for the hint; empty for none.
     pub key: String,
     /// The panel stands at the left edge of the screen, not at the right one.
     pub left: bool,
@@ -1186,5 +1186,9 @@ mod tests {
         assert_eq!(js("nodes.text.scrollTop"), "0");
         push("Deadlock/Haze v1.2.md", "Toxic Bullets", true);
         assert_eq!(js("nodes.text.scrollTop"), "500");
+
+        // No key for the mouse: no hint about one.
+        js("window.guides.update({ names: ['a.md'], current: 'a.md', blocks: [], key: '' })");
+        assert_eq!(js("nodes.hint.textContent"), "");
     }
 }

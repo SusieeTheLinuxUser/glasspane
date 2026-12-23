@@ -203,18 +203,11 @@ impl Notes {
             let mut bak = self.path.as_os_str().to_owned();
             bak.push(".bak");
             match std::fs::copy(&self.path, &bak) {
-                // Not eprintln!: it panics when stderr is gone (the terminal
-                // that started us closed, SIGHUP -> shutdown save), and that
-                // panic would abort before the write below.
-                Ok(_) => {
-                    use std::io::Write;
-                    let _ = writeln!(
-                        std::io::stderr(),
-                        "glasspane: {} changed outside the overlay; kept that version as {}",
-                        self.path.display(),
-                        bak.display()
-                    );
-                }
+                Ok(_) => eprintln!(
+                    "glasspane: {} changed outside the overlay; kept that version as {}",
+                    self.path.display(),
+                    bak.display()
+                ),
                 // Nothing there to preserve: a plain save.
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                 // Preservation is a precondition for replacing an external

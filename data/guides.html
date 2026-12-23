@@ -114,7 +114,7 @@ window.guides = {
     document.body.className = data.left ? 'left' : '';
     $('box').style.background = 'rgba(20, 20, 28, ' + ((data.pinned ? 0.6 : 0.88) * data.opacity) + ')';
     $('name').textContent = title(data.current) || 'Guides';
-    $('hint').textContent = data.clickable || !data.current ? ''
+    $('hint').textContent = data.clickable || !data.current || !data.key ? ''
       : data.key + (data.names.length > 1 ? ' to scroll or switch' : ' to scroll');
 
     var names = JSON.stringify(data.names);
