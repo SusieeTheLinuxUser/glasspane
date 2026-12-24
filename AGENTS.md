@@ -1,86 +1,88 @@
-# AGENTS.md
+# Glasspane
 
-Notes for coding agents and fresh sessions working on Glasspane.
+An in-game overlay for Linux, in the spirit of Overwolf: hotkeys put see-through panels over the running game (play time, stats, notes, timers, guides). Rust and GTK 4 with layer-shell; every panel is an HTML page in WebKitGTK. First target: KDE Plasma 6 on Wayland.
 
-## What this is
+Keep this file short: only what the next agent would get wrong without it. Delete what's outdated. No progress logs; git and PRs have those.
 
-An Overwolf-style in-game overlay for Linux. Rust. First target: KDE Plasma 6, Wayland.
+## Hard rules
 
-## Design rules
+**Safe with games and anti-cheat (EAC, BattlEye)**
 
-- **No injection into games.** No Vulkan/OpenGL layers, no LD_PRELOAD, no reading game memory. The overlay is its own Wayland layer-shell surface on the `overlay` layer. This keeps anti-cheat games (EAC, BattlEye) safe.
-- Click-through by default (empty input region). A global hotkey (XDG GlobalShortcuts portal) toggles interactive mode.
-- Panels are HTML/JS pages rendered in a webview.
-- Game detection: read `/proc`. For Proton/Wine games the real `.exe` is in the command line, and Wine rewrites argv after start, so re-read it on every poll.
+- Never inject anything into a game: no Vulkan or OpenGL layers, no `LD_PRELOAD`, no reading of game memory. The overlay is its own Wayland layer-shell surface on the `overlay` layer.
+- So there is no FPS counter: it would need the game's pipeline.
+- Games are found through `/proc` and Steam's files. System info comes from `/sys` and `/proc`. Gear values come only from Rig Hub's status file, never from D-Bus, USB or the hardware.
+- Click-through by default (empty input region). The overlay takes mouse and keyboard only while `takes_input()` is true, and Escape always gives them back.
+
+**Panels are local, files are the user's**
+
+- No remote URLs in a panel. Keep the CSP (`default-src 'none'`), the ephemeral network session and the blocked navigation. Text goes into a page as text (`textContent`), never as HTML.
+- Guides can come from anywhere, so they are untrusted: a name from the game or the page is only compared with what is in the folder, never joined to a path, and links in there are never followed.
+- A file that could not be read is never saved over: play history, notes, timer presets, config.
+
+**On the owner's PC**
+
+- Never start the overlay on the owner's desktop. Build and test headless. To see a change, use a virtual session: [docs/testing.md](docs/testing.md).
+- Unit tests use fixtures and temp folders, never the user's real files.
 - No Python. Podman, never Docker.
 
-## UI stack: gtk4 + gtk4-layer-shell (+ webkit6 for HTML panels)
+## Build, test, release
 
-Options weighed (2026-12-02):
+- Arch packages: `gtk4 gtk4-layer-shell webkitgtk-6.0`. Building and installing: see README.
+- Run what CI runs: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `nice -n 19 cargo test`.
+- `cargo run -- --status` is safe anywhere: it prints the game, play time and Rig Hub's state for scripts, exits before GTK starts and writes nothing.
+- CI runs in an Arch container because Ubuntu 24.04 has no gtk4-layer-shell package. `ci-ok` is the required check.
+- `dev` is the default branch and every PR goes into it. `main` is prod: a release is a PR from `dev` into `main`. Squash or merge commits are both fine.
 
-- **(a) gtk4 + gtk4-layer-shell + webkit6** — picked.
-  - Layer-shell, input regions and keyboard modes are one call each (`gtk4-layer-shell` crate, `gdk::Surface::set_input_region`).
-  - WebKitGTK 6 is a GTK4 widget, so HTML panels drop into the same window later. Maintained gtk-rs bindings.
-  - Cost: system libs (gtk4, gtk4-layer-shell, later webkitgtk-6.0) must be installed.
-- (b) smithay-client-toolkit + own rendering: full control, but we'd write text, layout and input ourselves, and there's no webview to host HTML panels. Too much work for the "panels are web pages" goal.
-- (c) wry/webkit2gtk + gtk3 layer-shell: wry is nice, but it's stuck on GTK3, and the gtk3-rs bindings are unmaintained. A dead end.
+## Working on X? Read this first
 
-The info box is an HTML page (`data/panel.html`) in a `webkit6::WebView` since milestone 3. The native GTK box stays as a fallback: it shows until the page finishes loading, and takes over for the rest of the run if the load fails or the web process dies.
+| Working on | Read |
+|---|---|
+| The window, modes, hotkeys, giving input back to the game, quitting | [docs/window.md](docs/window.md) |
+| Any panel or its HTML page, or a new one | [docs/panels.md](docs/panels.md) |
+| Game detection, play time, `config.ini`, saved files | [docs/data.md](docs/data.md) |
+| Trying a change; what was never tried in a real game | [docs/testing.md](docs/testing.md) |
+| Why something is the way it is | [docs/history.md](docs/history.md) |
 
-## Layout
+## Code map
 
-- `src/main.rs`: layer-shell window, mode switching, GlobalShortcuts portal (`ashpd`, `async-io` runtime on the GLib main loop). Six flags drive everything through `Overlay::apply()`: `interactive` (Shift+F2: panel shown, dimmed, takes clicks and keys), `pinned` (Shift+F3: panel shown as a click-through HUD, no dimming, persisted), `stats` (Shift+F4: stats panel shown, in-memory toggle), `notes` (Shift+F5: notes panel shown, in-memory toggle), `timers` (Shift+F6: timers panel open, in-memory toggle) and `guides` (Shift+F7: guides shown beside the panel, in-memory toggle, takes no input). Panel visible = any of the first five; input region and keyboard grab = `takes_input()` = `interactive || notes || timers` (notes and a new countdown must be typeable; `timers` only counts once its page has loaded). Escape clears those three, so closing one of them while pinned goes back to the HUD. The window is mapped only while the panel, the guides or the timers cue shows, and it goes away for a moment when input is given back with the HUD pinned: KWin returns the keyboard to the game only when the layer surface is unmapped, and GTK skips a frame with nothing to draw, so a window that stayed up kept showing the closed panel and kept its input. GTK 4.24 prints a harmless `gdkframetimings.c` warning now and then when the window comes back. A shortcut the portal lists without a key counts as not bound and is logged: that is what KDE reports, for good, after "Cancel" in its dialog. `glasspane --status` prints game/session/today/week/total and the Rig Hub state and exits before GTK starts (headless; the history is read, never saved). A failed shortcut bind (KDE dialog cancelled) keeps the overlay running; launching Glasspane again retries the bind. A pin save over a config.ini with a syntax error first copies the original to `config.ini.bak`.
-- `src/history.rs`: play sessions in `$XDG_DATA_HOME/glasspane/sessions.jsonl`, one JSON object per line (`game`, `app_id`, `start`, `end` in unix seconds). Saved every 30 s and on exit by an atomic rewrite (`.tmp` + fsync + rename) that follows a symlink chain to its final target (intermediate links stay intact) and keeps the file's mode; a torn line is skipped on load. Picked JSON lines over SQLite: no C build (bundled SQLite would be a slow compile), human-readable, and the file stays tiny. The same game that started before the last session's end + 60 s continues that session, so sessions never overlap and totals never double count. The start can move earlier when an earlier process is first seen in a later scan, but not while the current time is before the session's recorded end: `end` tracks the last recorded `now`, so after a clock rollback later polls can still have `now < end` for a long time, and during that whole window the recorded start is kept (a rollback must not look like an earlier process start). `today_start` / `week_start` (Monday) use the local timezone via `glib::DateTime`.
-- Shutdown: `glib-unix` `unix_signal_add_local` (kept installed, so a second Ctrl+C cannot kill the save) turns SIGTERM/SIGINT (logout, Ctrl+C) into `app.quit()`, so the `shutdown` handler still saves the history. glib 0.22 itself has no signal binding, and `glib-unix` with `default-features = false` does not compile (0.22.8), so keep its defaults.
-- `src/config.rs`: settings in `$XDG_CONFIG_HOME/glasspane/config.ini` (glib `KeyFile`, atomic save). A pin save writes through the config's whole symlink chain to the final target (dangling chains included, via the history's `resolve_links`); a looping or too-deep chain is refused with an error, never replaced. Holds `[hud] pinned` (written by Shift+F3), plus hand-set keys the app never writes: `[display] monitor` (a connector name like `DP-1`; an unknown name prints the connected connectors and falls back to the default output), `[hud] position` (`top-center` default; also `top-left`, `top-right`, `bottom-center`, `bottom-left`, `bottom-right` — moves the panel box inside the full-size window) and `[hud] opacity` (0.0-1.0, default 1.0, clamped — scales the panel background alphas in the native CSS and in every HTML page). Comment lines may start with `#` or `;` (a `;` inside a value is a list separator): glib's parser only knows `#` and stops at a `;` line, so after a parse error the file is reloaded with `;` lines turned into `#` lines.
-- `src/game.rs`: game detection from `/proc` + Steam manifests, session time formatting, game icon lookup (`steam_icon`: the top-level `<40 hex>.jpg` 32x32 file in `<steam root>/appcache/librarycache/<appid>/`; other art there has fixed names or sits in hex-named subfolders). Unit tests live here.
-- `data/*.desktop`: desktop entry. The portal ties shortcuts to the app ID `io.github.SusieeTheLinuxUser.Glasspane`.
-- `src/web.rs` + `data/panel.html`: the HTML info box. Rust pushes a `PanelData` JSON (serde_json, so text is escaped) into `window.glasspane.update()` on every refresh; the page sets text with `textContent` only. Panels are local-only: ephemeral network session, a CSP meta tag (`default-src 'none'`, images only as `data:` URIs, so the Steam icon is base64-inlined), and `decide-policy` blocks every navigation except the initial `about:blank` page and every new window. Keep it that way: no remote URLs in panels. Every view goes into the window through `web::framed`, which holds it at the size it was given; a bare WebView also asks for the size of its page and never shrinks again. New panels use `web::Page`: it loads the page when the panel is first opened (a loaded page costs about 45 MB), pushes data that changed, and loads it again on the next opening after its web process died.
-- `src/gear.rs` + `data/gear.html`: the "Gear" panel, a second webview under the info box showing Rig Hub's status (headset battery, cooler liquid temp, pump/fan RPM, CPU temp, mouse DPI). Its only data source is Rig Hub's read-only status file `rig-hub-status.json` — XDG_RUNTIME_DIR when that is an absolute path to a directory, else `${XDG_CACHE_HOME:-$HOME/.cache}/rig-hub` (the same file Rig Hub's KDE widget polls); no D-Bus/USB/hardware access, and the fallback dir is never created. The file is rewritten only when values change and outlives Rig Hub, so it counts as live while its mtime is fresh (< 10 s; a future mtime only within a 5 s skew) or a `rig-hub` process exists in `/proc` (the widget's `pgrep -x` check); missing, oversized (> 1 MiB), garbled or stale-without-process means the panel shows "Rig Hub not running". Rust pushes a `GearData` JSON into `window.gear.update()` on the same ~2 s refresh, skipping no-change pushes, and resizes the view to the row count (`web::gear_view_height`, matching gear.html's fixed line-heights, capped at 480 px; past the cap the gear page scrolls the extra rows) so added rows are never silently clipped; if the gear webview fails to load it is hidden for the rest of the run (no native fallback). The parser's unit tests read fixtures from `tests/fixtures/`, never the user's real file.
-- `src/sysinfo.rs`: the stats panel's System section, read only from `/sys` and `/proc` — uptime/load/memory from `/proc`, CPU and GPU temperatures from `/sys/class/hwmon` (`tempN_input` + `tempN_label` under each hwmon device's `name`, preferring package labels like "Package id 0"/"Tctl" for the CPU and "edge" for the GPU). No FPS counter: that would need the game's pipeline. No injection. Every read is size-capped and failure-tolerant; a missing sensor or file just omits its row. The parsers take paths/text as parameters and are unit-tested against fake hwmon trees in temp dirs.
-- `src/web.rs` + `data/stats.html`: the stats panel, a third webview under the gear panel toggled by the `stats` shortcut (Shift+F4). Rust pushes a `StatsData` JSON (header clock, per-game rows from `history::per_game_totals`, a "Recent sessions" section from `history::recent_sessions` — the five newest sessions, `end` clipped at now, each with its length and a "Today 18:32"/"Yesterday 21:05"/"Mon 08 Dec 21:05" start label from `history::session_when` in the local timezone — system rows from `sysinfo::collect`, opacity, pinned; the page renders Play time, then System, then Recent sessions, so past the 480 px cap the recent rows are the ones that scroll out of view) into `window.stats.update()` on the same ~2 s refresh, skipping no-change pushes, and resizes the view to the content (`web::stats_view_height`, matching stats.html's fixed line-heights, capped at 480 px; past the cap the stats page scrolls) so added rows are never silently clipped; if the stats webview fails to load it is hidden for the rest of the run (no native fallback). Same local-only rules as the other pages (ephemeral session, CSP, no navigation).
-- `src/notes.rs` + `src/web.rs` + `data/notes.html`: the notes panel, a fourth webview under the stats panel toggled by Shift+F5. Plain UTF-8 text in `$XDG_DATA_HOME/glasspane/notes.txt` (1 MiB cap on load and on edits; an oversized or unreadable file is never loaded nor overwritten that run, and the panel then shows "not saving" and is read-only; an over-cap edit is dropped and only flagged "not saving" — the textarea stays editable, so the paste can be deleted back under the cap and saving resumes). Rust pushes a `NotesData` JSON (`text`, opacity, pinned, `save_ok`) into `window.notes.update()` on the same ~2 s refresh, skipping no-change pushes so the textarea cursor is not reset while typing; the page only writes the text into the textarea while it is not focused. Edits go the other way through a `notes` script message handler (`window.webkit.messageHandlers.notes.postMessage`, sent immediately on input so a close/quit right after typing loses nothing), stored in `notes::Notes` and saved by the same atomic rewrite as the history (`history::atomic_write`: tmp + fsync + rename through symlink chains, new files 0600, existing mode kept) every 30 s, when the panel is closed and on exit. An outside edit to notes.txt is picked up on panel open while the store is clean, and a file changed externally since our last look is kept as `notes.txt.bak` before a save overwrites it. Opening the panel first blurs the textarea (hiding the view does not, so the page would otherwise skip the reloaded text as "being typed in") and forces one push, so it always opens on the stored text, then focuses the textarea; if the page fails to load or the web process dies, the notes toggle is cleared and input is released for the rest of the run. Fixed 340x220 view; no native fallback. Same local-only rules as the other pages.
-- `src/timers.rs` + `src/web.rs` + `data/timers.html`: the timers panel, right under the info box, toggled by Shift+F6: one stopwatch and one countdown per preset, all independent. Time is the boot clock (`/proc/uptime`), which counts on while the PC sleeps and ignores wall-clock changes. A running timer is only a start point on that clock, so nothing ticks in Rust; the page draws the digits itself from `Row::zero` (the boot time at which a timer reads zero) and stops 3 s after the last push, so a hidden page does no work. While the panel is closed, the same page shows the timers in use as small rows without controls wherever the panel shows (pinned HUD). `check_timers()` finds ended countdowns: it runs on the 2 s tick (free while no countdown runs) and gets a one-shot timeout only for the last 3 s, because glib timeouts stand still during sleep. The end shows as a native label above the panel (`cue`), with no page and no open panel needed, ignores `[hud] opacity`, takes no input, and stays until the timers panel is closed or the timers key is pressed; that press only clears it. The page posts `timers::Action` as JSON; unknown ids and garbage do nothing. Presets are a JSON list in `$XDG_DATA_HOME/glasspane/timers.json`, kept in a `notes::Notes` store (atomic save, size cap, `.bak` of an outside edit) and written only when a preset is added or removed; a file that is not a preset list is never overwritten and the panel says "not saving". Running timers are not saved: they end with Glasspane.
-- `src/guides.rs` + `src/web.rs` + `data/guides.html`: the guides panel, toggled by Shift+F7. It stays up while the user plays, so it stands at the side of the screen (right, or left when the HUD is at the right). `guides_area` in main.rs gives it the room beside a HUD of `web::HUD_WIDTH`, at most 620 px, so it needs no `web::framed`. It must never reach over the HUD: a WebView takes the clicks on its transparent parts too. It never asks for input: in interactive mode the mouse reaches it like the rest of the window, and only then does the page show the list of guides. Guides are the `.md` and `.txt` files in `$XDG_DATA_HOME/glasspane/guides`, after those in the folders in there whose names have the same letters and digits as the detected game (`guides::key`). The last game's guides stay when the game is gone. **Guides are untrusted.** Names from the game or the page are only compared with what is in the folder, never joined to a path. Links, pipes, hidden files and everything else that is not a plain file drop out by `DirEntry::file_type`, before anything is opened; only the `guides` folder itself may be a link. Caps: 1 MiB per guide, 5000 entries per folder and 5000 guides in the list, 5000 styled pieces per guide. Rust turns Markdown into a flat list of blocks (headings, bold, tables, code blocks; the rest stays as typed) and the page shows them with `textContent` only, so a guide cannot bring a script, a link or a picture. The folder and the open guide are read again on every 2 s refresh while the panel shows (about 4 ms, also for a 1 MB guide), so edits show by themselves, and the page gets a push only when something changed. The page remembers how far each guide was scrolled, for the run.
+- `src/main.rs`: the window, the modes (`Overlay::apply`), hotkeys, the 2 s refresh, `--status`, saving on quit.
+- `src/web.rs`: the WebViews, what Rust sends to each page, the heights of the views.
+- `data/*.html`: one page per panel. `panel.html` is the info box.
+- `src/game.rs`: which game runs, since when, and its Steam icon.
+- `src/history.rs`: play sessions and totals. Also `atomic_write` and `resolve_links`, which the other saved files use.
+- `src/config.rs`: `config.ini`.
+- `src/gear.rs`: Rig Hub's status file. `src/sysinfo.rs`: uptime, load, memory, temperatures.
+- `src/notes.rs`: the notes, and the file store that `timers.json` uses too.
+- `src/timers.rs`, `src/guides.rs`: the data of these two panels.
+- `data/io.github.SusieeTheLinuxUser.Glasspane.desktop`: the portal ties the hotkeys to this app ID. Don't rename it.
 
-## Build and run
+## Decisions (don't "fix" these)
 
-- Arch deps: `sudo pacman -S --needed gtk4 gtk4-layer-shell webkitgtk-6.0`.
-- `cargo build --release`, then `install -Dm755 target/release/glasspane ~/.local/bin/glasspane` (the desktop entry runs `glasspane` from `PATH`).
-- `install -Dm644 data/io.github.SusieeTheLinuxUser.Glasspane.desktop ~/.local/share/applications/io.github.SusieeTheLinuxUser.Glasspane.desktop` so the portal can match the app ID and the launcher shows Glasspane.
-- Run `glasspane` from a Plasma Wayland session (or pick it in the app launcher).
-- First run: KDE asks to confirm the shortcuts (defaults **Shift+F2** interactive panel, **Shift+F3** pin HUD, **Shift+F4** stats panel, **Shift+F5** notes panel, **Shift+F6** timers panel, **Shift+F7** guides panel). A newly added shortcut triggers that confirm once more. Change it later in System Settings → Shortcuts → Glasspane.
-- Agents: never launch the overlay on the user's desktop. Build and test headless (`nice -n 19 cargo test`).
-- CI (`.github/workflows/ci.yml`) runs fmt, clippy and tests in an `archlinux` container because Ubuntu 24.04 has no gtk4-layer-shell package. `ci-ok` is the required check.
+- The overlay can't follow the game to its monitor: Wayland doesn't tell other apps which output a window is on. It would take a KWin script. `[display] monitor` in `config.ini` picks the output instead.
+- GTK 4, gtk4-layer-shell and WebKitGTK 6 were picked over smithay-client-toolkit and wry ([why](docs/history.md)).
+- The app writes only `[hud] pinned` into `config.ini`. The other keys are set by hand.
+- Only the pinned HUD comes back after a restart. The other panels start closed, and running timers end with Glasspane.
+- "Session" is the age of the game's process, sleep included. The totals leave sleep out.
+- "Time's up" takes no input, ignores `[hud] opacity` and stays until it is cleared. While it shows, the timers key only clears it, so it can't grab the mouse in a fight.
 
-## Branches
+## Gotchas
 
-`dev` is the default branch and every PR goes into it. `main` is prod; a release is a PR from `dev` into `main`. Squash or merge commits are both fine.
+**Window and hotkeys**
 
-## Status
+- KWin gives the keyboard back to the game only when the window leaves the screen, and GTK skips a frame with nothing to draw. So `apply` hides the window first, and `update_window` keeps it up only while something shows.
+- After "Cancel" in KDE's shortcut dialog that key stays off, and KDE never asks again. The user sets it in System Settings → Shortcuts.
+- glib timeouts stand still while the PC sleeps, so the timers go by the boot clock (`/proc/uptime`).
+- `glib-unix` 0.22 doesn't compile without its default features. glib itself has no binding for Unix signals.
+- GTK 4.24 prints a `gdkframetimings.c` warning now and then when the window comes back. Harmless.
 
-- Play history compares wall time with Linux monotonic time on every poll. Gaps over 60 s beyond awake time split sessions. A gap always starts a new session, even after a clock rollback. If a scan misses the game, a final `pending_resume` JSON line holds the boundary until the next game observation. The optional session field `resume_at` prevents later scans and overlay restarts from restoring the gap. The Session label still shows process age. Sleep before the first poll cannot be inferred.
+**Panels**
 
-- 2026-12-02: repo created.
-- 2026-12-02: milestone 1 (proof of concept) code done: click-through overlay, Shift+F2 toggles a panel showing "Game · 2h 13m". Not yet tried on a real desktop.
-  - Session time = since the game's earliest process started (`/proc/<pid>/stat`), so it survives overlay restarts.
-  - Known gaps: Escape also closes interactive mode.
-- 2026-12-02: milestone 1 tested live in Deadlock by the user: works.
-- 2026-12-02: milestone 2 pinned HUD: Shift+F3 pins the info box as a click-through HUD (no dimming, all input goes to the game). The pinned state survives restarts.
-- 2026-12-02: play time history: sessions are tracked every 30 s even while the panel is hidden; the info box shows "Today … · This week …" for the running game.
-- 2026-12-02: nicer info box: game icon (from the Steam library cache) next to the name, "Session …" and "Today … · This week …". The icon is loaded once per game; if Steam has not cached it yet, it shows from the next game launch.
-- 2026-12-02: milestone 3 first HTML panel: the info box is rendered by WebKitGTK 6 from a local page fed by Rust, with the native box as fallback. Not yet tried on a real desktop.
-- 2026-12-02: monitor setting: `[display] monitor = DP-1` in config.ini picks the output. Following the game's monitor automatically is not possible: Wayland does not tell other apps which output a window is on (it would need a KWin script).
-- 2026-12-04: bug sweep: the HTML panel title is one line with an ellipsis (a wrapped title pushed the totals out of the fixed 110 px view); SIGTERM/SIGINT now quit cleanly so the last play time is saved. Open question, not checked on a real desktop: whether Escape still reaches the window's key controller while the WebView has keyboard focus.
-- 2026-12-05: bug sweep: Wine games whose truncated `comm` is cut mid-UTF-8 character are detected again (`stat`/`comm` read as bytes, converted lossily); a backwards clock step can no longer store an inverted session that let a later session overlap; the overlay now logs and quits when the shortcut portal closes its session instead of running on with dead hotkeys.
-- 2026-12-06: release 0.1.0 review fixes: Escape is caught in the capture phase, so a focused WebView cannot swallow it (still not checked on a real desktop); the shortcut portal streams are subscribed before binding and missing bound shortcuts are logged; saving `pinned` writes through a symlinked config.ini; week start is right on a day whose midnight DST skips.
-- 2026-12-06: gear panel: a second HTML panel under the info box shows Rig Hub's `rig-hub-status.json` (read-only) every ~2 s, with "Rig Hub not running" for a missing, garbled, or stale file with no rig-hub process. Not yet tried on a real desktop.
-- 2026-12-07: SubQ audit fixes: gear rows past the 480 px cap scroll in the gear page and the gear box is centered under the info box; history saves write through a symlinked `sessions.jsonl` and keep its file mode; a status-file mtime in the future only counts as fresh within a 5 s skew; a session's start can move earlier when an earlier process is first seen late (still never overlapping the previous session).
-- 2026-12-09: v0.2.0 HUD settings: `[hud] position` (top/bottom × left/center/right, default top-center) and `[hud] opacity` (0.0-1.0, default 1.0) in config.ini, hand-set like `[display] monitor`; position moves the panel box, opacity scales the panel background alphas in the native CSS and all HTML pages. Not yet tried on a real desktop.
-- 2026-12-09: v0.2.0 stats panel: Shift+F4 toggles a third HTML panel (data/stats.html) with per-game totals from sessions.jsonl (today / this week / all time, running game highlighted), fed by `history::per_game_totals`. Not yet tried on a real desktop.
-- 2026-12-09: v0.2.0 system info in the stats panel: clock, uptime, load, memory and CPU/GPU temperatures read from /sys and /proc only (src/sysinfo.rs); no FPS counter. Not yet tried on a real desktop.
-- 2026-12-09: v0.2.0 `glasspane --status`: prints game/session/today/week/total and the Rig Hub state, exits before GTK starts; the history is read, never saved. Ran headless in tests; not yet tried on a real desktop.
-- 2026-12-16: stats panel: a "Recent sessions" section under the per-game totals lists the five most recent sessions (game, duration, Today/Yesterday/date start label), fed by `history::recent_sessions` and `history::session_when`. Not yet tried on a real desktop.
-- 2026-12-17: notes panel (next README item after stats): Shift+F5 toggles an editable notes panel (data/notes.html) that persists to `$XDG_DATA_HOME/glasspane/notes.txt` via the history's atomic write; it takes keyboard input like interactive mode, Escape closes it, and its edits are saved every 30 s, on close and on exit. Not yet tried on a real desktop.
-- 2026-12-22: timers panel: Shift+F6, stopwatch and saved countdowns, "time's up" over the game. Found on the way and fixed: closing the last panel left it on screen and kept the game's clicks and keys, and the info and gear boxes came up as big as the window. All of it checked in a virtual KWin 6.8 session (`kwin_wayland --virtual` with a fullscreen test client), not on a real desktop: still open are a real game, a real sleep and the lock screen.
-- 2026-12-22: guides panel: Shift+F7 shows the user's own .md and .txt files from `$XDG_DATA_HOME/glasspane/guides`, those for the detected game first. Checked in the same virtual session with hostile and 1 MB guides, not on a real desktop. Every panel the README names now exists.
+- Every view goes into the window through `web::framed`. A bare WebView grows to the size of its page and never shrinks again. Only the guides go without: `guides_area` sizes them.
+- A WebView takes the clicks on its transparent parts too, so the guides must never reach over the HUD.
+- The view heights in `web.rs` repeat numbers from the CSS of the pages. Change both.
+- New panels use `web::Page`, which loads a page on first use (about 45 MB each).
+
+**Data**
+
+- Wine rewrites a game's command line after the start, so it is read again on every scan.
+- No `eprintln!` in what saves on quit: it panics when the terminal is gone, and the rest isn't saved. Use `writeln!` to `std::io::stderr()` and ignore the result.
