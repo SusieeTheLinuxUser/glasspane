@@ -85,4 +85,4 @@ Keep this file short: only what the next agent would get wrong without it. Delet
 **Data**
 
 - Wine rewrites a game's command line after the start, so it is read again on every scan.
-- No `eprintln!` in what saves on quit: it panics when the terminal is gone, and the rest isn't saved. Use `writeln!` to `std::io::stderr()` and ignore the result.
+- `eprintln!` here is our own, from the top of `main.rs`: Rust's panics when the terminal is gone, and the rest isn't saved. Keep it above the `mod` lines and never write `std::eprintln!`.
