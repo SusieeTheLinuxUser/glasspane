@@ -69,4 +69,4 @@ Timers and guides are a `web::Page`. The four older panels load their pages when
 - The panel never asks for input. While the overlay has the mouse anyway, the page also shows the list of guides, if there are at least two.
 - Folder and guide are read again every 2 s while the panel shows (about 4 ms, even for 1 MB), so edits show by themselves. The page remembers for the run how far each guide was scrolled.
 - The last game's guides stay when the game is gone, or a missed scan would close the guide somebody is reading.
-- The path in the hint "No guides yet" starts with `~`, so no user name shows on a stream. Only a data folder outside the home folder shows in full.
+- The path in the hint "No guides yet" starts with `~`, so no user name shows on a stream. A data folder outside the home folder shows as `$XDG_DATA_HOME/glasspane/guides`.
