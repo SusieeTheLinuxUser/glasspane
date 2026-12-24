@@ -1,6 +1,18 @@
 //! Glasspane: a click-through overlay on the Wayland `overlay` layer.
 //! Global shortcuts (XDG GlobalShortcuts portal): Shift+F2 toggles an interactive
-//! panel, Shift+F3 pins/unpins a click-through HUD.
+//! panel, Shift+F3 pins/unpins a click-through HUD, and Shift+F4 to Shift+F7 show
+//! or hide the stats, notes, timers and guides panels.
+
+/// std's `eprintln!` panics when it cannot print, say because the terminal that
+/// started us is closed. That would end the overlay before everything is saved,
+/// so in this crate the message is dropped instead. The modules only get this
+/// one while it stands above the `mod` lines.
+macro_rules! eprintln {
+    ($($arg:tt)*) => {{
+        use std::io::Write;
+        let _ = writeln!(std::io::stderr(), $($arg)*);
+    }};
+}
 
 mod config;
 mod game;
@@ -257,7 +269,8 @@ struct Overlay {
     /// still show, without controls, wherever the panel shows.
     timers: Cell<bool>,
     timers_store: RefCell<timers::Timers>,
-    /// The timers shortcut as the user knows it, for the cue ("Shift+F6").
+    /// The timers shortcut as the user knows it, for the cue ("Shift+F6");
+    /// empty while it has no key.
     timers_key: RefCell<String>,
     /// Guides panel shown (own toggle, not persisted). Never takes input: in
     /// interactive mode the mouse reaches it like everything else.
@@ -269,7 +282,8 @@ struct Overlay {
     guides_game: RefCell<String>,
     /// The guides panel stands at the left edge, away from a HUD at the right.
     guides_left: bool,
-    /// The interactive mode shortcut, for the hint in the guides panel.
+    /// The interactive mode shortcut, for the hint in the guides panel; empty
+    /// while it has no key.
     interactive_key: RefCell<String>,
     /// HUD opacity from `[hud] opacity` (constant for the run).
     opacity: f64,
@@ -695,8 +709,13 @@ fn local_date_time(now: i64) -> glib::DateTime {
 }
 
 /// The cue for a countdown: what is over, and in small type since when and
-/// which key clears it.
+/// which key clears it, or which shortcut when that has no key.
 fn cue_markup(name: &str, at: &glib::DateTime, key: &str) -> String {
+    let key = if key.is_empty() {
+        "the timers shortcut"
+    } else {
+        key
+    };
     format!(
         "{}: time's up\n<span size='60%' weight='normal'>{} · {} clears this</span>",
         glib::markup_escape_text(name),
@@ -899,8 +918,8 @@ fn build(app: &gtk::Application) {
         history: RefCell::new(history::History::open_default()),
         notes_store: RefCell::new(notes::Notes::open_default()),
         timers_store: RefCell::new(timers::Timers::open_default()),
-        timers_key: RefCell::new("Shift+F6".to_string()),
-        interactive_key: RefCell::new("Shift+F2".to_string()),
+        timers_key: RefCell::default(),
+        interactive_key: RefCell::default(),
     });
 
     // The native box stays until the HTML page finished loading; if the web
@@ -1174,8 +1193,9 @@ fn build(app: &gtk::Application) {
         glib::ControlFlow::Continue
     });
 
-    // A failed bind (e.g. the KDE dialog was cancelled) is retried when the
+    // A failed bind (e.g. KDE's first dialog was cancelled) is retried when the
     // app is launched again, since a relaunch only re-activates this instance.
+    // KDE does not ask again then: it gives the keys set in System Settings.
     let bind_failed = Rc::new(Cell::new(false));
     let (o, failed) = (overlay.clone(), bind_failed.clone());
     app.connect_activate(move |app| {
@@ -1283,8 +1303,9 @@ fn bind_shortcuts(app: &gtk::Application, o: Rc<Overlay>, failed: Rc<Cell<bool>>
             _ => {}
         };
         match listen_for_shortcut(dispatch, keys).await {
-            // e.g. the user cancelled the KDE shortcut dialog: keep running,
-            // the pinned HUD still works and shortcuts can be approved later.
+            // e.g. the user cancelled KDE's first shortcut dialog: keep running,
+            // the pinned HUD still works, and keys set later in System Settings
+            // work after a relaunch.
             Err(e) => {
                 eprintln!(
                     "glasspane: global shortcuts not bound ({e}); the overlay keeps running, launch Glasspane again to retry"
@@ -1300,8 +1321,8 @@ fn bind_shortcuts(app: &gtk::Application, o: Rc<Overlay>, failed: Rc<Cell<bool>>
 }
 
 /// Binds the shortcuts and calls `on_shortcut` with the id of each one that is
-/// pressed. `on_key` gets the key the user has set for the interactive mode
-/// and for the timers panel, now and whenever it changes.
+/// pressed. `on_key` gets the key the user has set for each of them, now and
+/// whenever it changes; empty for none.
 async fn listen_for_shortcut(
     on_shortcut: impl Fn(&str),
     on_key: impl Fn(&str, &str),
@@ -1332,8 +1353,14 @@ async fn listen_for_shortcut(
     let mut closed = pin!(session.receive_closed().await?.fuse());
     let bound = portal
         .bind_shortcuts(&session, &shortcuts, None, Default::default())
-        .await?
-        .response()?;
+        .await
+        .and_then(|request| request.response());
+    if bound.is_err() {
+        // KDE reports a key press to every open session. Next to the one of a
+        // retry, this one would make a panel open and close at once.
+        let _ = session.close().await;
+    }
+    let bound = bound?;
     for id in [
         SHORTCUT_ID,
         PIN_SHORTCUT_ID,
@@ -1350,14 +1377,7 @@ async fn listen_for_shortcut(
             );
         }
     }
-    let learn_keys = |shortcuts: &[Shortcut]| {
-        for id in [SHORTCUT_ID, TIMERS_SHORTCUT_ID] {
-            if let Some(key) = key_of(shortcuts, id) {
-                on_key(id, key);
-            }
-        }
-    };
-    learn_keys(bound.shortcuts());
+    learn_keys(bound.shortcuts(), &on_key);
     // Returns why listening stopped: the portal closed the session, or the
     // activation stream ended (e.g. the D-Bus connection went away).
     loop {
@@ -1367,12 +1387,20 @@ async fn listen_for_shortcut(
                 None => return Ok("activation stream ended"),
             },
             // The user set another key in System Settings.
-            event = changed.select_next_some() => learn_keys(event.shortcuts()),
+            event = changed.select_next_some() => learn_keys(event.shortcuts(), &on_key),
             event = closed.next() => return Ok(match event {
                 Some(_) => "closed the session",
                 None => "session signal stream ended",
             }),
         }
+    }
+}
+
+/// Passes on the key of each shortcut in the list: an empty one when it has
+/// none, so that it is not shown with the key it had before.
+fn learn_keys(shortcuts: &[Shortcut], on_key: impl Fn(&str, &str)) {
+    for shortcut in shortcuts {
+        on_key(shortcut.id(), shortcut.trigger_description());
     }
 }
 
@@ -1453,6 +1481,91 @@ mod tests {
         let markup = cue_markup("<b>R&D</b>", &at, "Meta+<");
         let (_, text, _) = gtk::pango::parse_markup(&markup, '\0').expect("valid markup");
         assert_eq!(text, "<b>R&D</b>: time's up\n21:14 · Meta+< clears this");
+    }
+
+    #[test]
+    fn a_shortcut_without_a_key_does_not_show_an_old_one() {
+        let value = |text: &str| serde_json::json!({ "signature": "s", "value": text });
+        let timers_key = RefCell::new(String::new());
+        // The user sets a key in System Settings and takes it away again. In
+        // between comes a list without the shortcut, as KDE sends them while
+        // its dialog asks about a new one: that says nothing about the key.
+        for (id, key, shown) in [
+            (TIMERS_SHORTCUT_ID, "Meta+T", "Meta+T"),
+            (SHORTCUT_ID, "Meta+G", "Meta+T"),
+            (TIMERS_SHORTCUT_ID, "", ""),
+        ] {
+            let info =
+                serde_json::json!({ "description": value(""), "trigger_description": value(key) });
+            let list = serde_json::json!([[id, info]]).to_string();
+            let list: Vec<Shortcut> = serde_json::from_str(&list).unwrap();
+            learn_keys(&list, |id, key| {
+                if id == TIMERS_SHORTCUT_ID {
+                    timers_key.replace(key.to_string());
+                }
+            });
+            assert_eq!(*timers_key.borrow(), shown);
+        }
+        let at = glib::DateTime::new(&glib::TimeZone::utc(), 2026, 12, 2, 21, 14, 0.0).unwrap();
+        let markup = cue_markup("Roshan", &at, &timers_key.borrow());
+        assert!(
+            markup.contains("21:14 · the timers shortcut clears this"),
+            "{markup}"
+        );
+    }
+
+    /// Once the terminal that started us is closed, no message can be printed.
+    /// std's `eprintln!` panics then, but not in a test, where the output is
+    /// caught. So this test runs itself again as a program of its own, with a
+    /// stderr that takes nothing.
+    #[test]
+    fn everything_is_saved_without_a_terminal() {
+        const DIR: &str = "GLASSPANE_TEST_WITHOUT_TERMINAL";
+        if let Some(dir) = std::env::var_os(DIR) {
+            return save_with_complaints(std::path::Path::new(&dir));
+        }
+        let dir = temp_dir("no-terminal");
+        let full = std::fs::File::options().write(true).open("/dev/full");
+        let run = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "tests::everything_is_saved_without_a_terminal"])
+            .arg("--nocapture")
+            .env(DIR, &dir)
+            .stdout(std::process::Stdio::null())
+            .stderr(full.unwrap())
+            .status();
+        assert!(run.unwrap().success(), "a message stopped the saving");
+        let saved = |name: &str| std::fs::read_to_string(dir.join(name)).unwrap();
+        assert!(saved("config.ini").contains("pinned=true"));
+        assert!(saved("timers.json").contains("\"15 min\""));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Saves everything, and each save has something to complain about.
+    fn save_with_complaints(dir: &std::path::Path) {
+        let config = dir.join("config.ini");
+        std::fs::write(&config, "[hud").unwrap();
+        config::save_pinned_to(&config, true).unwrap();
+
+        // Another program wrote timers.json, and at first a folder is in the
+        // way of the copy that is kept of it: a removed preset has to wait.
+        let (presets, copy) = (dir.join("timers.json"), dir.join("timers.json.bak"));
+        let mut timers = timers::Timers::open(presets.clone());
+        std::fs::write(&presets, "[]").unwrap();
+        std::fs::create_dir(&copy).unwrap();
+        timers.act(timers::Action::Remove { id: 1 }, 0);
+        std::fs::remove_dir(&copy).unwrap();
+
+        // The history and the notes cannot be saved: a file has the name of
+        // their folder. The rest is what happens on quitting.
+        let folder = dir.join("folder");
+        let mut history = history::History::open(folder.join("sessions.jsonl"));
+        let mut notes = notes::Notes::open(folder.join("notes.txt"));
+        std::fs::write(&folder, "").unwrap();
+        history.observe(60, Some(("Deadlock", None, 0)));
+        notes.set_text("x".to_string());
+        history.save_if_dirty();
+        notes.save_if_dirty();
+        timers.save_if_dirty();
     }
 
     #[test]
