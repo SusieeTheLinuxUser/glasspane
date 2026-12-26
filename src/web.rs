@@ -7,7 +7,7 @@ use std::rc::Rc;
 use gtk4::{gdk, gio, glib, prelude::*};
 use webkit6::prelude::*;
 
-use crate::{game, guides, history, timers};
+use crate::{game, guides, history, panels, timers};
 
 /// One refresh of the info box, serialized to the panel page as JSON.
 #[derive(serde::Serialize)]
@@ -455,6 +455,244 @@ fn page_script(name: &str, data: &impl serde::Serialize) -> String {
     format!("window.{name}.update({json});")
 }
 
+/// What a page of the user's own gets: numbers instead of ready-made text.
+/// docs/your-own-panels.md explains every key.
+#[derive(serde::Serialize)]
+pub struct UserData {
+    pub game: Option<String>,
+    /// In seconds, like the next two.
+    pub session: Option<u64>,
+    pub today: Option<i64>,
+    pub week: Option<i64>,
+    /// Rig Hub's rows, each a label and a value.
+    pub gear: Option<Vec<(String, String)>>,
+    /// How solid the page should paint its background.
+    pub opacity: f64,
+}
+
+/// JS snippet that hands `data` to the page's own `update` function. An error in
+/// there shows like every other one. The 0 is what comes back to Rust, instead
+/// of whatever `update` returns: that could be of any size.
+fn user_script(data: &UserData) -> String {
+    let json = serde_json::to_string(data).expect("UserData serializes");
+    format!(
+        "if (document.readyState === 'complete' && typeof update === 'function') {{
+          try {{ update({json}); }} catch (e) {{ reportError(e); }}
+        }}
+        0"
+    )
+}
+
+/// Runs in the page before its own scripts and shows their errors at the bottom.
+const USER_ERRORS: &str = "(function () {
+  var box = document.createElement('pre');
+  box.style.cssText = 'position: fixed; left: 0; right: 0; bottom: 0; z-index: 2147483647;' +
+    'margin: 0; padding: 6px 10px; background: #a11; color: #fff; font: 12px monospace;' +
+    'white-space: pre-wrap; overflow-wrap: anywhere;';
+  function show(text) {
+    box.textContent = text;
+    document.documentElement.append(box);
+  }
+  addEventListener('error', function (e) {
+    show(e.message + ' (' + e.filename.split('/').pop() + ', line ' + e.lineno + ')');
+  });
+  addEventListener('unhandledrejection', function (e) { show(String(e.reason)); });
+})();";
+
+/// The address of the page of every panel of the user's own. They do not meet:
+/// each has its own process and its own session.
+const USER_PAGE: &str = "glasspane://panel/index.html";
+
+/// What such a page may load: files from its folder, and nothing from the
+/// network. It cannot loosen this itself. No workers, because one would start
+/// without any rules.
+const USER_RULES: &str = "default-src 'none'; script-src 'self' 'unsafe-inline'; \
+    worker-src 'none'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; \
+    font-src 'self' data:";
+
+/// A panel of the user's own while it is open. Its page can come from anywhere,
+/// so it gets data from Rust but has no way to send any. Dropping this takes it
+/// out of the window and ends its process.
+pub struct UserPanel {
+    /// Goes into the window: the page, or what is wrong with it.
+    pub frame: gtk4::Box,
+    name: String,
+    /// Hidden for good once the page has failed.
+    view: webkit6::WebView,
+    /// The last script pushed, to run it again when the page has loaded.
+    script: RefCell<String>,
+    /// How often `tick` ran since the page last answered.
+    silent: Rc<Cell<u32>>,
+}
+
+impl UserPanel {
+    pub fn new(panel: &panels::Panel) -> Rc<UserPanel> {
+        // Past this many MB, looked at every 2 s, WebKit ends the process of the
+        // page, before the game runs out of memory.
+        let mut memory = webkit6::MemoryPressureSettings::new();
+        memory.set_memory_limit(500);
+        memory.set_kill_threshold(1.0);
+        memory.set_poll_interval(2.0);
+        let context = webkit6::WebContext::builder()
+            .memory_pressure_settings(&memory)
+            .build();
+        let folder = panel.folder.clone();
+        context.register_uri_scheme("glasspane", move |request| {
+            let path = request.path().unwrap_or_default();
+            let opened = panels::file(&folder, &path).and_then(|file| {
+                let mime = gio::content_type_guess(Some(&file), None::<&[u8]>).0;
+                let stream = gio::File::for_path(file).read(gio::Cancellable::NONE);
+                Some((stream.ok()?, mime))
+            });
+            match opened {
+                Some((stream, mime)) => request.finish(&stream, -1, Some(&mime)),
+                None => request.finish_error(&mut glib::Error::new(
+                    gio::IOErrorEnum::NotFound,
+                    &format!(
+                        "could not find {} in its folder",
+                        path.trim_start_matches('/')
+                    ),
+                )),
+            }
+        });
+
+        let view = locked_view(Some(&context));
+        view.set_size_request(panel.manifest.width, panel.manifest.height);
+        // Clicks and the wheel work, keys stay with the panels of Glasspane.
+        view.set_can_focus(false);
+        if let Some(settings) = WebViewExt::settings(&view) {
+            settings.set_enable_webrtc(false);
+            settings.set_enable_media_stream(false);
+            settings.set_enable_fullscreen(false);
+        }
+        if let Some(session) = view.network_session() {
+            // The rules let some requests through, `<link rel="preconnect">` for
+            // one. Those end at a proxy that is not there.
+            let mut nowhere = webkit6::NetworkProxySettings::new(Some("http://127.0.0.1:1"), &[]);
+            session.set_proxy_settings(webkit6::NetworkProxyMode::Custom, Some(&mut nowhere));
+            session.connect_download_started(|_, download| download.cancel());
+        }
+        // Nothing that asks the user for something, and no windows of WebKit.
+        view.connect_permission_request(|_, request| {
+            request.deny();
+            true
+        });
+        view.connect_script_dialog(|_, _| true);
+        view.connect_print(|_, _| true);
+        view.connect_run_file_chooser(|_, _| true);
+        view.connect_run_color_chooser(|_, _| true);
+        view.connect_context_menu(|_, _, _| true);
+        if let Some(ucm) = view.user_content_manager() {
+            ucm.add_script(&webkit6::UserScript::new(
+                USER_ERRORS,
+                webkit6::UserContentInjectedFrames::TopFrame,
+                webkit6::UserScriptInjectionTime::Start,
+                &[],
+                &[],
+            ));
+        }
+
+        let frame = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+        frame.append(&framed(&view));
+        let open = Rc::new(UserPanel {
+            frame,
+            name: panel.manifest.name.clone(),
+            view,
+            script: RefCell::default(),
+            silent: Rc::default(),
+        });
+
+        // Weak, or the view would keep itself alive after the panel is closed.
+        let weak = Rc::downgrade(&open);
+        open.view.connect_load_changed(move |_, event| {
+            if let Some(open) = weak.upgrade()
+                && event == webkit6::LoadEvent::Finished
+            {
+                open.run_script();
+            }
+        });
+        let weak = Rc::downgrade(&open);
+        open.view.connect_load_failed(move |_, _, _, err| {
+            if let Some(open) = weak.upgrade() {
+                open.fail(err.message());
+            }
+            true
+        });
+        let weak = Rc::downgrade(&open);
+        open.view.connect_web_process_terminated(move |_, reason| {
+            use webkit6::WebProcessTerminationReason::*;
+            if let Some(open) = weak.upgrade() {
+                open.fail(match reason {
+                    ExceededMemoryLimit => "it used too much memory and was stopped",
+                    TerminatedByApi => "it did not answer any more and was stopped",
+                    _ => "it crashed",
+                });
+            }
+        });
+
+        match &panel.problem {
+            Some(problem) => open.fail(&format!("panel.json: {problem}")),
+            None => open.view.load_uri(USER_PAGE),
+        }
+        open
+    }
+
+    /// Calls `update(data)` on the page, now and again when it has loaded.
+    pub fn push(&self, data: &UserData) {
+        self.script.replace(user_script(data));
+        self.run_script();
+    }
+
+    fn run_script(&self) {
+        // Even a page that never loaded would start a process for this.
+        if !self.view.get_visible() {
+            return;
+        }
+        let silent = self.silent.clone();
+        self.view.evaluate_javascript(
+            &self.script.borrow(),
+            None,
+            None,
+            None::<&gio::Cancellable>,
+            move |_| silent.set(0),
+        );
+    }
+
+    /// Runs every 2 s, after a push. WebKit does not notice a page that is stuck
+    /// in its own script and keeps a CPU core busy, so after 10 s without an
+    /// answer it is ended here.
+    pub fn tick(&self) {
+        self.silent.set(self.silent.get() + 1);
+        if self.silent.get() > 5 && self.view.get_visible() {
+            self.view.terminate_web_process();
+        }
+    }
+
+    /// Shows what went wrong in place of the page.
+    fn fail(&self, why: &str) {
+        if !self.view.get_visible() {
+            return;
+        }
+        eprintln!("glasspane: the panel \"{}\" failed: {why}", self.name);
+        self.view.set_visible(false);
+        let label = gtk4::Label::new(Some(&format!("{}: {why}", self.name)));
+        label.add_css_class("panel");
+        label.set_xalign(0.0);
+        label.set_wrap(true);
+        label.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
+        label.set_max_width_chars(36);
+        self.frame.append(&label);
+    }
+}
+
+impl Drop for UserPanel {
+    fn drop(&mut self) {
+        if let Some(column) = self.frame.parent().and_downcast::<gtk4::Box>() {
+            column.remove(&self.frame);
+        }
+    }
+}
+
 /// A WebView for a panel page that is loaded right away.
 fn new_view(html: &str, width: i32, height: i32) -> webkit6::WebView {
     let view = blank_view();
@@ -464,9 +702,10 @@ fn new_view(html: &str, width: i32, height: i32) -> webkit6::WebView {
     view
 }
 
-/// The WebView hosting a panel page. Ephemeral network session, transparent
-/// background, and the page may never navigate anywhere but its initial load.
-fn blank_view() -> webkit6::WebView {
+/// The WebView hosting a page of Glasspane, or with a `context` one of the
+/// user's own. Ephemeral network session, transparent background, and it may
+/// never navigate anywhere but to that page.
+fn locked_view(context: Option<&webkit6::WebContext>) -> webkit6::WebView {
     let settings = webkit6::Settings::new();
     settings.set_enable_javascript(true);
     settings.set_enable_developer_extras(false);
@@ -475,15 +714,20 @@ fn blank_view() -> webkit6::WebView {
     settings.set_enable_page_cache(false);
 
     let session = webkit6::NetworkSession::new_ephemeral();
-    let view = webkit6::WebView::builder()
+    let mut builder = webkit6::WebView::builder()
         .network_session(&session)
-        .settings(&settings)
-        .build();
+        .settings(&settings);
+    let mut page = "about:blank";
+    if let Some(context) = context {
+        builder = builder
+            .web_context(context)
+            .default_content_security_policy(USER_RULES);
+        page = USER_PAGE;
+    }
+    let view = builder.build();
     view.set_background_color(&gdk::RGBA::TRANSPARENT);
 
-    // Only our own page (about:blank) may load: no other navigation, no new
-    // windows. Responses only follow an allowed navigation, so they pass.
-    view.connect_decide_policy(|_, decision, kind| {
+    view.connect_decide_policy(move |_, decision, kind| {
         let uri = decision
             .clone()
             .downcast::<webkit6::NavigationPolicyDecision>()
@@ -491,20 +735,33 @@ fn blank_view() -> webkit6::WebView {
             .and_then(|nav| nav.navigation_action())
             .and_then(|action| action.request())
             .and_then(|request| request.uri());
-        let allowed = match kind {
-            webkit6::PolicyDecisionType::NavigationAction => uri.as_deref() == Some("about:blank"),
-            webkit6::PolicyDecisionType::Response => true,
-            _ => false,
-        };
-        if allowed {
+        if may_open(page, kind, uri.as_deref()) {
             decision.use_();
         } else {
             decision.ignore();
         }
         true
     });
+    view
+}
 
-    // The default right-click menu offers Reload, which the policy above lets
+/// Only the view's own page may load, or a place in it (`#here`): no other
+/// navigation, no new windows. Responses only follow an allowed navigation, so
+/// they pass.
+fn may_open(page: &str, kind: webkit6::PolicyDecisionType, uri: Option<&str>) -> bool {
+    match kind {
+        webkit6::PolicyDecisionType::NavigationAction => {
+            uri.and_then(|uri| uri.split('#').next()) == Some(page)
+        }
+        webkit6::PolicyDecisionType::Response => true,
+        _ => false,
+    }
+}
+
+/// The WebView for a page of Glasspane itself.
+fn blank_view() -> webkit6::WebView {
+    let view = locked_view(None);
+    // The default right-click menu offers Reload, which `may_open` lets
     // through (it is about:blank again): the page restarts empty, and since
     // Rust skips no-change pushes it stays empty. On the notes page the next
     // keystroke would then post that empty text and save it over notes.txt.
@@ -1190,5 +1447,123 @@ mod tests {
         // No key for the mouse: no hint about one.
         js("window.guides.update({ names: ['a.md'], current: 'a.md', blocks: [], key: '' })");
         assert_eq!(js("nodes.hint.textContent"), "");
+    }
+
+    #[test]
+    fn a_page_opens_nothing_but_itself() {
+        use webkit6::PolicyDecisionType::*;
+        for page in ["about:blank", USER_PAGE] {
+            assert!(may_open(page, NavigationAction, Some(page)));
+            assert!(may_open(
+                page,
+                NavigationAction,
+                Some(&format!("{page}#top"))
+            ));
+            assert!(!may_open(page, NewWindowAction, Some(page)));
+            for uri in [
+                "",
+                "http://127.0.0.1/",
+                "https://example.org/#about:blank",
+                "file:///etc/passwd",
+                "steam://run/1",
+                "data:text/html,x",
+                "blob:glasspane://panel/1",
+                "about:srcdoc",
+                "glasspane://panel/other.html",
+                "glasspane://panel/index.html.exe",
+                "glasspane://panel/index.html?q=1",
+                "glasspane://elsewhere/index.html",
+            ] {
+                assert!(!may_open(page, NavigationAction, Some(uri)), "{uri}");
+            }
+            assert!(!may_open(page, NavigationAction, None));
+        }
+    }
+
+    #[test]
+    fn the_users_pages_load_from_their_folder_only() {
+        for rule in USER_RULES.split("; ") {
+            let mut words = rule.split_whitespace();
+            let kind = words.next().unwrap();
+            for source in words {
+                // `data:` holds the whole picture or font itself.
+                let own = ["'none'", "'self'", "'unsafe-inline'"].contains(&source);
+                let picture = source == "data:" && ["img-src", "font-src"].contains(&kind);
+                assert!(own || picture, "{rule}");
+            }
+        }
+        // Everything that is not named, and workers, which start without rules.
+        assert!(USER_RULES.starts_with("default-src 'none';"));
+        assert!(USER_RULES.contains("; worker-src 'none';"));
+    }
+
+    fn user_data() -> UserData {
+        UserData {
+            game: Some("</script> \"Boss\" \\".to_string()),
+            session: Some(3 * 60 * 60 + 5 * 60 + 59),
+            today: Some(0),
+            week: None,
+            gear: Some(vec![("Headset".to_string(), "75%".to_string())]),
+            opacity: 0.6,
+        }
+    }
+
+    #[test]
+    fn the_users_pages_get_what_the_how_to_says() {
+        let how_to = include_str!("../docs/your-own-panels.md");
+        let data = serde_json::to_value(user_data()).unwrap();
+        let keys: Vec<&String> = data.as_object().unwrap().keys().collect();
+        assert_eq!(
+            keys,
+            ["game", "gear", "opacity", "session", "today", "week"]
+        );
+        for key in keys {
+            assert!(how_to.contains(&format!("| `data.{key}` |")), "{key}");
+        }
+    }
+
+    #[test]
+    fn the_example_panel_works() {
+        let page = run_page(include_str!("../examples/panels/break-clock/index.html"));
+        let js = |script: &str| {
+            let value = page.evaluate(script).unwrap().to_str().to_string();
+            assert!(page.exception().is_none(), "{:?}", page.exception());
+            value
+        };
+        let text = "nodes.game.textContent + '|' + nodes.time.textContent";
+        js("var reported = ''; function reportError(e) { reported += e; }");
+        // Not before the whole page is there.
+        js(&user_script(&user_data()));
+        assert_eq!(js("Object.keys(nodes).length"), "0");
+        js("document.readyState = 'complete'");
+        assert_eq!(js(&user_script(&user_data())), "0");
+        assert_eq!(js(text), "</script> \"Boss\" \\|3h 5m");
+        assert_eq!(js("document.body.className"), "late");
+        assert_eq!(js("nodes.box.style.background"), "rgba(20, 20, 28, 0.6)");
+        // Without a game.
+        js(&user_script(&UserData {
+            game: None,
+            session: None,
+            ..user_data()
+        }));
+        assert_eq!(js(text), "No game|–");
+        assert_eq!(js("document.body.className + reported"), "");
+
+        // A mistake in the page shows there, and a page needs no `update`.
+        js(
+            "var handlers = {}, shown = document.documentElement = node();
+            function addEventListener(name, handler) { handlers[name] = handler; }",
+        );
+        js(USER_ERRORS);
+        js("reportError = function (e) {
+              handlers.error({ message: String(e), filename: 'glasspane://panel/a.js', lineno: 7 });
+            }; update = function () { nope(); }");
+        js(&user_script(&user_data()));
+        assert_eq!(
+            js("shown.children[0].textContent"),
+            "ReferenceError: Can't find variable: nope (a.js, line 7)"
+        );
+        js("update = undefined");
+        assert_eq!(js(&user_script(&user_data())), "0");
     }
 }

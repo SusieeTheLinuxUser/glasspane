@@ -12,8 +12,10 @@ const GROUP_DISPLAY: &str = "display";
 const KEY_MONITOR: &str = "monitor";
 
 /// Where the HUD sits on the output, from `[hud] position` in config.ini
-/// (set by hand; the app never writes it).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// (set by hand; the app never writes it). A panel of the user's own has the
+/// same choice in its `panel.json`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "kebab-case")]
 pub enum HudPosition {
     TopCenter,
     TopLeft,
@@ -24,6 +26,15 @@ pub enum HudPosition {
 }
 
 impl HudPosition {
+    pub const ALL: [HudPosition; 6] = [
+        HudPosition::TopCenter,
+        HudPosition::TopLeft,
+        HudPosition::TopRight,
+        HudPosition::BottomCenter,
+        HudPosition::BottomLeft,
+        HudPosition::BottomRight,
+    ];
+
     /// Parses a config value, case-insensitive, `-`/`_`/space as separators
     /// ("top-center", "Top_Center", "top center" all work).
     pub fn parse(value: &str) -> Option<HudPosition> {
