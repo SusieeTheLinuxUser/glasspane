@@ -101,5 +101,6 @@ A page can come from anywhere, so nothing in it is trusted. On 2026-12-26 a host
 WebRTC is off as well: it uses UDP, which passes by a proxy.
 
 - WebKit looks at the memory limit only every 30 s unless told otherwise. A page that eats memory takes gigabytes in that time.
+- The limit of a page counts its own process only. Blobs and databases are in the network process, which all pages share, so that has a limit too (`limit_shared_memory`). Links that `may_open` refuses fill the memory of Glasspane itself, so a page is stopped after 1000 of them.
 - `is-web-process-responsive` stays true for a page in an endless loop. `UserPanel::tick` counts the missing answers instead.
 - `console.log` does not reach the terminal, whatever the setting for it says. So `USER_ERRORS` shows the errors in the page.

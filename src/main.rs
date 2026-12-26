@@ -962,6 +962,7 @@ fn build(app: &gtk::Application) {
     native.add_css_class("panel");
     native.append(&row);
 
+    web::limit_shared_memory();
     let web_view = web::new_panel_view();
     web_view.set_visible(false);
 

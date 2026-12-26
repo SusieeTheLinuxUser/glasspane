@@ -534,16 +534,27 @@ pub struct UserPanel {
     silent: Rc<Cell<u32>>,
 }
 
+/// Past this many MB, looked at every 2 s, WebKit ends the process, before the
+/// game runs out of memory.
+fn memory_limit() -> webkit6::MemoryPressureSettings {
+    let mut memory = webkit6::MemoryPressureSettings::new();
+    memory.set_memory_limit(500);
+    memory.set_kill_threshold(1.0);
+    memory.set_poll_interval(2.0);
+    memory
+}
+
+/// Limits the one process of WebKit that all pages share: what a page of the
+/// user's own puts into a `Blob` or a database is in there. WebKit starts it
+/// again by itself. Works only before the first view is made.
+pub fn limit_shared_memory() {
+    webkit6::NetworkSession::set_memory_pressure_settings(&mut memory_limit());
+}
+
 impl UserPanel {
     pub fn new(panel: &panels::Panel) -> Rc<UserPanel> {
-        // Past this many MB, looked at every 2 s, WebKit ends the process of the
-        // page, before the game runs out of memory.
-        let mut memory = webkit6::MemoryPressureSettings::new();
-        memory.set_memory_limit(500);
-        memory.set_kill_threshold(1.0);
-        memory.set_poll_interval(2.0);
         let context = webkit6::WebContext::builder()
-            .memory_pressure_settings(&memory)
+            .memory_pressure_settings(&memory_limit())
             .build();
         let folder = panel.folder.clone();
         context.register_uri_scheme("glasspane", move |request| {
@@ -652,7 +663,7 @@ impl UserPanel {
             if let Some(open) = weak.upgrade() {
                 open.fail(match reason {
                     ExceededMemoryLimit => "it used too much memory and was stopped",
-                    TerminatedByApi => "it did not answer any more and was stopped",
+                    TerminatedByApi => "it was stuck and was stopped",
                     _ => "it crashed",
                 });
             }
@@ -759,7 +770,8 @@ fn locked_view(context: Option<&webkit6::WebContext>) -> webkit6::WebView {
     let view = builder.build();
     view.set_background_color(&gdk::RGBA::TRANSPARENT);
 
-    view.connect_decide_policy(move |_, decision, kind| {
+    let refused = Cell::new(0);
+    view.connect_decide_policy(move |view, decision, kind| {
         let uri = decision
             .clone()
             .downcast::<webkit6::NavigationPolicyDecision>()
@@ -771,6 +783,11 @@ fn locked_view(context: Option<&webkit6::WebContext>) -> webkit6::WebView {
             decision.use_();
         } else {
             decision.ignore();
+            // Asking without end fills the memory of Glasspane, not of the page.
+            refused.set(refused.get() + 1);
+            if refused.get() == 1000 {
+                view.terminate_web_process();
+            }
         }
         true
     });
