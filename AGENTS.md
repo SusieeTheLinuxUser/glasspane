@@ -17,7 +17,7 @@ Keep this file short: only what the next agent would get wrong without it. Delet
 
 - No remote URLs in a panel. Keep the CSP (`default-src 'none'`), the ephemeral network session and the blocked navigation. Text goes into a page as text (`textContent`), never as HTML.
 - Guides can come from anywhere, so they are untrusted: a name from the game or the page is only compared with what is in the folder, never joined to a path, and links in there are never followed.
-- The user's own panels can too. Their pages get data from Rust and must have no way to answer: never give them a message handler. Don't loosen a lock in `web::UserPanel` before reading [what each one stops](docs/panels.md#the-users-own-panels-srcpanelsrs-webuserpanel).
+- The user's own panels can too. Their pages get data from Rust and must have no way to answer: never give them a message handler. Never call `evaluate_javascript` on them either: WebKit takes that for a click of the user. Don't loosen a lock in `web::UserPanel` before reading [what each one stops](docs/panels.md#the-users-own-panels-srcpanelsrs-webuserpanel).
 - A file that could not be read is never saved over: play history, notes, timer presets, config.
 
 **On the owner's PC**

@@ -1345,9 +1345,6 @@ fn build(app: &gtk::Application) {
         if flags.iter().any(|flag| flag.get()) || o.user_panels_open() {
             o.refresh();
         }
-        for panel in o.user_panels.borrow().values() {
-            panel.tick();
-        }
         o.check_timers();
         glib::ControlFlow::Continue
     });

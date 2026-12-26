@@ -44,7 +44,8 @@ They come from the XDG GlobalShortcuts portal (`ashpd`, on the GLib main loop).
 
 ## Every 2 and 30 seconds
 
-- 2 s: `refresh()` if one of the six flags is on or a panel of the user's own is open, `tick()` for each of those, and `check_timers()`.
+- 2 s: `refresh()` if one of the six flags is on or a panel of the user's own is open, and `check_timers()`.
+- 0.5 s: `UserPanel::tick()`, only while such a panel is open.
 - 30 s, also with everything closed: the running game goes into the history. Then history, notes and timer presets are saved if they changed.
 
 ## Quitting saves

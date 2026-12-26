@@ -82,7 +82,7 @@ What they are for the user: [your-own-panels.md](your-own-panels.md). A test com
 - The switches are GTK widgets, so no page can press one. They never take the focus, or the Space of a jump would press one.
 - The files come through our own address, `glasspane://panel/`, and `panels::file` decides which. A path counts only if it is its own real path inside the folder. That leaves out `..`, links, pipes and folders.
 - Every open panel has its own `WebContext`, process and session. Switching it off drops the `UserPanel`, and that ends the process. So the handlers on its view hold weak references only.
-- `update(data)` runs every 2 s, changed or not. The answer shows that the page is still alive.
+- The page loads its data itself, every 2 s, changed or not: `USER_DATA` is a script that calls its `update(data)`.
 
 A page can come from anywhere, so nothing in it is trusted. On 2026-12-26 a hostile page tried this in the virtual session, with a stand-in for the network. What got through without each lock:
 
@@ -97,10 +97,12 @@ A page can come from anywhere, so nothing in it is trusted. On 2026-12-26 a host
 | `POPUPS` off, no drop-downs | A calendar, a drop-down or the bubble at a wrong form field is a window of its own. It stays when Shift+F2 closes the overlay, and keeps the mouse and the keys from the game. |
 | `set_can_focus(false)` | A text field in the page takes the keys. |
 | No script message handler | It could do what Glasspane's own pages do, like saving notes. |
+| No `evaluate_javascript` | WebKit takes a script from Rust for a click of the user. While it runs, the page can write to the clipboard, and with enough callbacks it hits that moment. |
 
-WebRTC is off as well: it uses UDP, which passes by a proxy.
+WebRTC is off as well: it uses UDP, which passes by a proxy. There is no lock for the middle click: while the overlay takes input, it pastes what a page selects, also by script.
 
 - WebKit looks at the memory limit only every 30 s unless told otherwise. A page that eats memory takes gigabytes in that time.
-- The limit of a page counts its own process only. Blobs and databases are in the network process, which all pages share, so that has a limit too (`limit_shared_memory`). Every question to `may_open` takes memory in Glasspane itself. So a page of the user's loads once, and 1000 more tries, to open itself or anything else, stop it.
-- `is-web-process-responsive` stays true for a page in an endless loop, and nobody looks at its memory meanwhile. So `UserPanel::tick` counts the missing answers, and has less patience when one of our processes is over 1 GB.
-- `console.log` does not reach the terminal, whatever the setting for it says. So `USER_ERRORS` shows the errors in the page.
+- The limit of a page counts its own process only. Blobs and databases are in the network process, which all pages share, so that has a limit too (`limit_shared_memory`). Every load that comes to nothing leaves a few KB in Glasspane itself. So a page of the user's loads once, and 1000 refused tries stop it, or fewer when the addresses are very long.
+- Moves to a `#here` in the page have to stay allowed. When a script makes one, WebKit does not wait for our answer. When the user clicks, a no counts, so a test with scripts alone misses that. But `reload()`, a form, `pushState` or a frameset can turn the same address into a load. So a second `LoadEvent::Started` stops the page, and each move counts as a hundredth of a refused try.
+- `is-web-process-responsive` stays true for a page in an endless loop, and nobody looks at its memory meanwhile. So `UserPanel::tick` asks the page something twice a second and counts the missing answers. It has less patience when one of our processes is over 1 GB: a greedy loop fills up to 3 GB in a second.
+- `console.log` does not reach the terminal, whatever the setting for it says. So `USER_START` shows the errors in the page.

@@ -3,6 +3,7 @@
 use std::cell::{Cell, RefCell};
 use std::path::Path;
 use std::rc::Rc;
+use std::time::Duration;
 
 use gtk4::{gdk, gio, glib, prelude::*};
 use webkit6::prelude::*;
@@ -470,21 +471,23 @@ pub struct UserData {
     pub opacity: f64,
 }
 
-/// JS snippet that hands `data` to the page's own `update` function. An error in
-/// there shows like every other one. The 0 is what comes back to Rust, instead
-/// of whatever `update` returns: that could be of any size.
+/// JS snippet that hands `data` to the page's own `update` function.
 fn user_script(data: &UserData) -> String {
     let json = serde_json::to_string(data).expect("UserData serializes");
-    format!(
-        "if (document.readyState === 'complete' && typeof update === 'function') {{
-          try {{ update({json}); }} catch (e) {{ reportError(e); }}
-        }}
-        0"
-    )
+    format!("if (typeof update === 'function') update({json});")
 }
 
-/// Runs in the page before its own scripts and shows their errors at the bottom.
-const USER_ERRORS: &str = "(function () {
+/// Runs in the page before its own scripts. It shows errors at the bottom, and
+/// loads `USER_DATA` every 2 s, by its full address because a page can have a
+/// `<base>`.
+const USER_START: &str = "(function () {
+  addEventListener('load', function ask() {
+    setTimeout(ask, 2000);
+    var script = document.createElement('script');
+    script.src = 'glasspane://panel/.data?' + Date.now();
+    script.onload = script.onerror = function () { script.remove(); };
+    document.documentElement.append(script);
+  });
   var box = document.createElement('pre');
   box.style.cssText = 'position: fixed; left: 0; right: 0; bottom: 0; z-index: 2147483647;' +
     'margin: 0; padding: 6px 10px; background: #a11; color: #fff; font: 12px monospace;' +
@@ -502,6 +505,11 @@ const USER_ERRORS: &str = "(function () {
 /// The address of the page of every panel of the user's own. They do not meet:
 /// each has its own process and its own session.
 const USER_PAGE: &str = "glasspane://panel/index.html";
+
+/// The path of the latest `user_script` there. The page has to load it: while
+/// Rust runs a script in a page, WebKit takes that for a click of the user, and
+/// lets the page write to the clipboard.
+const USER_DATA: &str = "/.data";
 
 /// What such a page may load: files from its folder, and nothing from the
 /// network. It cannot loosen this itself. No workers, because one would start
@@ -528,19 +536,19 @@ pub struct UserPanel {
     name: String,
     /// Hidden for good once the page has failed.
     view: webkit6::WebView,
-    /// The last script pushed, to run it again when the page has loaded.
-    script: RefCell<String>,
+    /// What `USER_DATA` holds, the last `user_script`.
+    script: Rc<RefCell<String>>,
     /// How often `tick` ran since the page last answered.
     silent: Rc<Cell<u32>>,
 }
 
-/// Past this many MB, looked at every 2 s, WebKit ends the process, before the
-/// game runs out of memory.
+/// Past this many MB, looked at twice a second, WebKit ends the process, before
+/// the game runs out of memory.
 fn memory_limit() -> webkit6::MemoryPressureSettings {
     let mut memory = webkit6::MemoryPressureSettings::new();
     memory.set_memory_limit(500);
     memory.set_kill_threshold(1.0);
-    memory.set_poll_interval(2.0);
+    memory.set_poll_interval(0.5);
     memory
 }
 
@@ -557,12 +565,15 @@ fn biggest(pid: u32) -> u64 {
         let text = std::fs::read_to_string(format!("/proc/{pid}/{file}"));
         text.unwrap_or_default()
     };
-    let pages = read("statm").split(' ').nth(1).and_then(|n| n.parse().ok());
+    let own = read("status").lines().find_map(|line| {
+        let size = line.strip_prefix("VmRSS:")?;
+        size.split_whitespace().next()?.parse().ok()
+    });
     read(&format!("task/{pid}/children"))
         .split_whitespace()
         .filter_map(|child| child.parse().ok())
         .map(biggest)
-        .fold(pages.unwrap_or(0) * 4 / 1024, u64::max)
+        .fold(own.unwrap_or(0) / 1024, u64::max)
 }
 
 impl UserPanel {
@@ -571,8 +582,16 @@ impl UserPanel {
             .memory_pressure_settings(&memory_limit())
             .build();
         let folder = panel.folder.clone();
+        let script: Rc<RefCell<String>> = Rc::default();
+        let latest = script.clone();
         context.register_uri_scheme("glasspane", move |request| {
             let path = request.path().unwrap_or_default();
+            if path == USER_DATA {
+                let script = glib::Bytes::from_owned(latest.borrow().clone());
+                let stream = gio::MemoryInputStream::from_bytes(&script);
+                request.finish(&stream, -1, Some("text/javascript; charset=utf-8"));
+                return;
+            }
             let opened = panels::file(&folder, &path).and_then(|file| {
                 let mime = gio::content_type_guess(Some(&file), None::<&[u8]>).0;
                 let stream = gio::File::for_path(file).read(gio::Cancellable::NONE);
@@ -637,7 +656,7 @@ impl UserPanel {
         view.connect_context_menu(|_, _, _| true);
         if let Some(ucm) = view.user_content_manager() {
             ucm.add_script(&webkit6::UserScript::new(
-                USER_ERRORS,
+                USER_START,
                 webkit6::UserContentInjectedFrames::TopFrame,
                 webkit6::UserScriptInjectionTime::Start,
                 &[],
@@ -651,17 +670,21 @@ impl UserPanel {
             frame,
             name: panel.manifest.name.clone(),
             view,
-            script: RefCell::default(),
+            script,
             silent: Rc::default(),
         });
 
         // Weak, or the view would keep itself alive after the panel is closed.
         let weak = Rc::downgrade(&open);
+        let started = Cell::new(false);
         open.view.connect_load_changed(move |_, event| {
-            if let Some(open) = weak.upgrade()
-                && event == webkit6::LoadEvent::Finished
+            // With `#here` in its address even a `reload()` looks like a move to that
+            // place, so `may_open` lets it through.
+            if event == webkit6::LoadEvent::Started
+                && started.replace(true)
+                && let Some(open) = weak.upgrade()
             {
-                open.run_script();
+                open.fail("it loaded itself again and was stopped");
             }
         });
         let weak = Rc::downgrade(&open);
@@ -683,6 +706,11 @@ impl UserPanel {
             }
         });
 
+        let weak = Rc::downgrade(&open);
+        glib::timeout_add_local(Duration::from_millis(500), move || {
+            weak.upgrade().is_some_and(|open| open.tick()).into()
+        });
+
         match &panel.problem {
             Some(problem) => open.fail(&format!("panel.json: {problem}")),
             None => open.view.load_uri(USER_PAGE),
@@ -690,37 +718,28 @@ impl UserPanel {
         open
     }
 
-    /// Calls `update(data)` on the page, now and again when it has loaded.
+    /// The page gets this the next time it asks.
     pub fn push(&self, data: &UserData) {
         self.script.replace(user_script(data));
-        self.run_script();
     }
 
-    fn run_script(&self) {
-        // Even a page that never loaded would start a process for this.
-        if !self.view.get_visible() {
-            return;
-        }
-        let silent = self.silent.clone();
-        self.view.evaluate_javascript(
-            &self.script.borrow(),
-            None,
-            None,
-            None::<&gio::Cancellable>,
-            move |_| silent.set(0),
-        );
-    }
-
-    /// Runs every 2 s, after a push. A page that is stuck in its own script keeps
-    /// a CPU core busy, and WebKit neither notices that nor looks at its memory
-    /// meanwhile. So it is ended here: after 10 s without an answer, and sooner
-    /// when a process gets too big.
-    pub fn tick(&self) {
-        self.silent.set(self.silent.get() + 1);
-        let late = self.silent.get();
-        if late > 5 || (late > 1 && biggest(std::process::id()) > 1000) {
+    /// Runs twice a second until the page fails. A page that is stuck in its own
+    /// script keeps a CPU core busy, and WebKit neither notices that nor looks at
+    /// its memory meanwhile. So it is ended here: after 10 s without an answer,
+    /// and at the first one that is missing when a process gets too big. On a
+    /// fast PC a loop can fill 3 GB in a second.
+    fn tick(&self) -> bool {
+        let late = self.silent.replace(self.silent.get() + 1);
+        if late >= 20 || (late > 0 && biggest(std::process::id()) > 1000) {
             self.fail("it was stuck and was stopped");
         }
+        // Any question will do, as long as the page has to answer it itself.
+        let silent = self.silent.clone();
+        self.view
+            .can_execute_editing_command("Undo", gio::Cancellable::NONE, move |_| {
+                silent.set(0);
+            });
+        self.view.get_visible()
     }
 
     /// Shows what went wrong in place of the page.
@@ -789,8 +808,8 @@ fn locked_view(context: Option<&webkit6::WebContext>) -> webkit6::WebView {
     view.set_background_color(&gdk::RGBA::TRANSPARENT);
 
     let once = context.is_some();
-    let opened = Cell::new(false);
-    let refused = Cell::new(0);
+    let loaded = Cell::new(false);
+    let asked = Cell::new(0);
     view.connect_decide_policy(move |view, decision, kind| {
         let uri = decision
             .clone()
@@ -799,19 +818,22 @@ fn locked_view(context: Option<&webkit6::WebContext>) -> webkit6::WebView {
             .and_then(|nav| nav.navigation_action())
             .and_then(|action| action.request())
             .and_then(|request| request.uri());
-        // A page of the user's loads once. After that even its own address is
-        // refused and counted: asking for it in a loop fills the memory as well.
-        let again =
-            once && kind == webkit6::PolicyDecisionType::NavigationAction && opened.replace(true);
-        if !again && may_open(page, kind, uri.as_deref()) {
+        // WebKit keeps a few KB in Glasspane for every load that comes to nothing,
+        // so a page may not ask without end. A move to `#here` counts a little,
+        // because it can be such a load in disguise.
+        let price = if may_open(page, loaded.get(), kind, uri.as_deref()) {
+            loaded.set(once);
             decision.use_();
+            1
         } else {
             decision.ignore();
-            // Asking without end fills the memory of Glasspane, not of the page.
-            refused.set(refused.get() + 1);
-            if refused.get() == 1000 {
-                view.terminate_web_process();
-            }
+            100
+        };
+        // An address can be megabytes long.
+        let length = uri.map_or(0, |uri| uri.len());
+        asked.set(asked.get() + price + length / 1000);
+        if asked.get() >= 100_000 {
+            view.terminate_web_process();
         }
         true
     });
@@ -820,11 +842,20 @@ fn locked_view(context: Option<&webkit6::WebContext>) -> webkit6::WebView {
 
 /// Only the view's own page may load, or a place in it (`#here`): no other
 /// navigation, no new windows. Responses only follow an allowed navigation, so
-/// they pass.
-fn may_open(page: &str, kind: webkit6::PolicyDecisionType, uri: Option<&str>) -> bool {
+/// they pass. A page of the user's loads once: when it is `loaded`, only the
+/// places in it are left.
+fn may_open(
+    page: &str,
+    loaded: bool,
+    kind: webkit6::PolicyDecisionType,
+    uri: Option<&str>,
+) -> bool {
     match kind {
         webkit6::PolicyDecisionType::NavigationAction => {
-            uri.and_then(|uri| uri.split('#').next()) == Some(page)
+            uri.is_some_and(|uri| match uri.split_once('#') {
+                Some((start, _)) => start == page,
+                None => uri == page && !loaded,
+            })
         }
         webkit6::PolicyDecisionType::Response => true,
         _ => false,
@@ -1526,13 +1557,14 @@ mod tests {
     fn a_page_opens_nothing_but_itself() {
         use webkit6::PolicyDecisionType::*;
         for page in ["about:blank", USER_PAGE] {
-            assert!(may_open(page, NavigationAction, Some(page)));
-            assert!(may_open(
-                page,
-                NavigationAction,
-                Some(&format!("{page}#top"))
-            ));
-            assert!(!may_open(page, NewWindowAction, Some(page)));
+            let place = format!("{page}#top");
+            assert!(may_open(page, false, NavigationAction, Some(page)));
+            assert!(!may_open(page, true, NavigationAction, Some(page)));
+            for loaded in [false, true] {
+                assert!(may_open(page, loaded, NavigationAction, Some(&place)));
+                assert!(!may_open(page, loaded, NewWindowAction, Some(&place)));
+            }
+            assert!(!may_open(page, false, NewWindowAction, Some(page)));
             for uri in [
                 "",
                 "http://127.0.0.1/",
@@ -1547,9 +1579,9 @@ mod tests {
                 "glasspane://panel/index.html?q=1",
                 "glasspane://elsewhere/index.html",
             ] {
-                assert!(!may_open(page, NavigationAction, Some(uri)), "{uri}");
+                assert!(!may_open(page, false, NavigationAction, Some(uri)), "{uri}");
             }
-            assert!(!may_open(page, NavigationAction, None));
+            assert!(!may_open(page, false, NavigationAction, None));
         }
     }
 
@@ -1604,12 +1636,7 @@ mod tests {
             value
         };
         let text = "nodes.game.textContent + '|' + nodes.time.textContent";
-        js("var reported = ''; function reportError(e) { reported += e; }");
-        // Not before the whole page is there.
         js(&user_script(&user_data()));
-        assert_eq!(js("Object.keys(nodes).length"), "0");
-        js("document.readyState = 'complete'");
-        assert_eq!(js(&user_script(&user_data())), "0");
         assert_eq!(js(text), "</script> \"Boss\" \\|3h 5m");
         assert_eq!(js("document.body.className"), "late");
         assert_eq!(js("nodes.box.style.background"), "rgba(20, 20, 28, 0.6)");
@@ -1620,24 +1647,26 @@ mod tests {
             ..user_data()
         }));
         assert_eq!(js(text), "No game|–");
-        assert_eq!(js("document.body.className + reported"), "");
-
-        // A mistake in the page shows there, and a page needs no `update`.
-        js(
-            "var handlers = {}, shown = document.documentElement = node();
-            function addEventListener(name, handler) { handlers[name] = handler; }",
-        );
-        js(USER_ERRORS);
-        js("reportError = function (e) {
-              handlers.error({ message: String(e), filename: 'glasspane://panel/a.js', lineno: 7 });
-            }; update = function () { nope(); }");
-        js(&user_script(&user_data()));
-        assert_eq!(
-            js("shown.children[0].textContent"),
-            "ReferenceError: Can't find variable: nope (a.js, line 7)"
-        );
+        assert_eq!(js("document.body.className"), "");
+        // A page needs no `update`.
         js("update = undefined");
-        assert_eq!(js(&user_script(&user_data())), "0");
+        js(&user_script(&user_data()));
+
+        // What runs in every page: it asks for the data again and again.
+        js(
+            "var handlers = {}, wait, shown = document.documentElement = node();
+            function addEventListener(name, handler) { handlers[name] = handler; }
+            setTimeout = function (run, ms) { wait = [run, ms]; };",
+        );
+        js(USER_START);
+        js("handlers.load()");
+        let data = format!("glasspane://panel{USER_DATA}?");
+        assert!(js("shown.children[0].src").starts_with(&data));
+        js("shown.children = []; wait[0]()");
+        assert_eq!(js("shown.children[0].tag + wait[1]"), "script2000");
+        // And it shows a mistake in the page there.
+        js("handlers.error({ message: 'Oh', filename: 'glasspane://panel/a.js', lineno: 7 })");
+        assert_eq!(js("shown.children[1].textContent"), "Oh (a.js, line 7)");
     }
 
     #[test]
@@ -1651,7 +1680,7 @@ mod tests {
             .spawn()
             .unwrap();
         let found = (0..80).any(|_| {
-            std::thread::sleep(std::time::Duration::from_millis(100));
+            std::thread::sleep(Duration::from_millis(100));
             biggest(parent.id()) >= 64
         });
         parent.kill().unwrap();

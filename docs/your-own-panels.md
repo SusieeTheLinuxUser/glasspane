@@ -11,6 +11,8 @@ mkdir -p ~/.local/share/glasspane/panels
 cp -r examples/panels/break-clock ~/.local/share/glasspane/panels/
 ```
 
+If you have set `XDG_DATA_HOME`, `glasspane/panels` belongs in there instead of `~/.local/share`.
+
 Press **Shift+F2** and tick "Break clock" under "Your panels". It shows how long you have been playing, and after two hours it asks for a break. Close the overlay: the panel stays, and your clicks go through it to the game. To get rid of it, press **Shift+F2** again and untick it.
 
 ## Make one
@@ -71,7 +73,8 @@ Show names with `textContent`, not with `innerHTML`: they can hold any character
 It can:
 
 - run its own JavaScript and use scripts, styles, pictures and fonts from its folder
-- react to clicks and the mouse wheel while **Shift+F2** is on
+- react to clicks and the mouse wheel while the overlay has your mouse: after **Shift+F2**, or with the notes or timers open
+- use links to a place in the page, like `<a href="#more">`
 
 It cannot:
 
@@ -83,11 +86,11 @@ It cannot:
 - open a drop-down (`<select>`) or a calendar: use buttons
 - save anything. What it remembers is gone when you untick it.
 
-So trying a panel from somebody else is like opening a web page that has no internet: it runs code, but WebKit keeps that apart from your files.
+So trying a panel from somebody else is like opening a web page that has no internet: it runs code, but WebKit keeps that apart from your files. Like a web page it can change your clipboard when you click in it. While the overlay has your mouse, it can also change what a middle click pastes.
 
 ## When something is wrong
 
-- In place of the panel there is a message: a typo in `panel.json` (with its line), no `index.html`, the page crashed, used more than 500 MB of memory, or got stuck: no answer for 10 seconds, or 1000 tries to open a link or itself. Repair it, untick the panel and tick it again.
+- In place of the panel there is a message: a typo in `panel.json` (with its line), no `index.html`, the page crashed, loaded itself again, used more than 500 MB of memory, or got stuck: no answer for 10 seconds (sooner if it fills the memory), or 1000 tries to open a link or itself. Repair it, untick the panel and tick it again.
 - A red bar at the bottom of the panel is an error in your script, with the file and the line.
 - It is not in the list: it has to be a real folder right inside `panels`, not a link, and its name must not start with a dot.
 
