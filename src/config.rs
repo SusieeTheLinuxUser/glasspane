@@ -70,12 +70,18 @@ fn load_key_file(
     if !first.as_ref().is_err_and(|e| e.is::<glib::KeyFileError>()) {
         return first;
     }
-    // Unreadable after all, or not UTF-8 text: report the first error, like
-    // any other I/O error.
+    // Unreadable after all, or not UTF-8 text: refuse like any other I/O
+    // error, so a pin save cannot rewrite a file it could not read.
     let Ok(text) = std::fs::read_to_string(path) else {
-        return first;
+        return Err(glib::Error::new(
+            glib::FileError::Inval,
+            "config.ini is not valid UTF-8",
+        ));
     };
-    file.load_from_data(&with_hash_comments(&text), flags)
+    // Windows Notepad and some editors start the file with this mark. glib
+    // then treats the first line as garbage and drops every setting.
+    let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
+    file.load_from_data(&with_hash_comments(text), flags)
 }
 
 /// The file's text with `;` comment lines rewritten as `#` comments: only a
@@ -619,6 +625,40 @@ mod tests {
         assert_eq!(load_position_from(&path), HudPosition::BottomLeft);
         assert_eq!(load_opacity_from(&path), 0.65);
         assert!(load_pinned_from(&path));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn utf8_bom_does_not_drop_settings_or_rewrite_the_file() {
+        let dir = temp_dir("utf8-bom");
+        let path = dir.join("config.ini");
+        std::fs::write(
+            &path,
+            "\u{feff}[hud]\nposition = bottom-left\nopacity = 0.8\n[display]\nmonitor = DP-1\n",
+        )
+        .unwrap();
+        assert_eq!(load_position_from(&path), HudPosition::BottomLeft);
+        assert_eq!(load_opacity_from(&path), 0.8);
+        assert_eq!(load_monitor_from(&path).as_deref(), Some("DP-1"));
+        save_pinned_to(&path, true).unwrap();
+        assert!(load_pinned_from(&path));
+        assert_eq!(load_position_from(&path), HudPosition::BottomLeft);
+        assert_eq!(load_opacity_from(&path), 0.8);
+        assert_eq!(load_monitor_from(&path).as_deref(), Some("DP-1"));
+        assert!(!dir.join("config.ini.bak").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn non_utf8_config_is_not_saved_over() {
+        let dir = temp_dir("non-utf8");
+        let path = dir.join("config.ini");
+        let bytes = b"[hud]\nposition = bottom-left\n; pozycja \xa5\n[display]\nmonitor = DP-1\n";
+        std::fs::write(&path, bytes).unwrap();
+        assert_eq!(load_position_from(&path), HudPosition::TopCenter);
+        assert!(save_pinned_to(&path, true).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        assert!(!dir.join("config.ini.bak").exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

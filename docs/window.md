@@ -16,7 +16,7 @@ For work on `src/main.rs`. The Gotchas in [AGENTS.md](../AGENTS.md) come first; 
 A hotkey changes its flag and calls `Overlay::apply()`, which works out the rest:
 
 - The panel with the info box and the gear shows while any of the first five is on.
-- `takes_input()` decides dimming, keyboard grab and input region together: interactive mode, notes or an open timers panel. The timers count only once their page is there, so input is never taken for an empty screen.
+- `takes_input()` decides dimming, keyboard grab and input region together: interactive mode, notes or an open timers panel. Notes and timers count only once their page is there, so input is never taken for an empty screen.
 - `pinned_hud()` means pinned and not taking input. The boxes are lighter then.
 
 Escape closes interactive mode, notes and timers together. With the HUD pinned you are back at the HUD. Stats and guides stay open. So does "time's up", unless the timers panel was open. The window catches Escape in the capture phase, before a page with the focus can swallow it.
