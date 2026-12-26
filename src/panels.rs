@@ -62,27 +62,34 @@ pub fn list(root: &Path) -> Vec<Panel> {
     };
     guides::entries(&root, FileType::is_dir)
         .into_iter()
-        .filter_map(|folder| {
-            let name = folder.file_name()?.to_string_lossy().into_owned();
-            let (mut manifest, problem) = match manifest(&folder) {
-                Ok(manifest) => (manifest, None),
-                Err(problem) => (Manifest::default(), Some(problem)),
-            };
-            manifest.name = timers::clean(manifest.name.trim());
-            if manifest.name.is_empty() {
-                manifest.name = timers::clean(&name);
-            }
-            // A size far off the screen would only trouble GTK.
-            manifest.width = manifest.width.clamp(20, 4000);
-            manifest.height = manifest.height.clamp(20, 4000);
-            let panel = Panel {
-                folder,
-                manifest,
-                problem,
-            };
-            (!name.starts_with('.')).then_some(panel)
-        })
+        .filter(|folder| !folder_name(folder).starts_with('.'))
+        .map(read)
         .collect()
+}
+
+/// The panel in a folder from `list`, as its files are now.
+pub fn read(folder: PathBuf) -> Panel {
+    let (mut manifest, problem) = match manifest(&folder) {
+        Ok(manifest) => (manifest, None),
+        Err(problem) => (Manifest::default(), Some(problem)),
+    };
+    manifest.name = timers::clean(manifest.name.trim());
+    if manifest.name.is_empty() {
+        manifest.name = timers::clean(&folder_name(&folder));
+    }
+    // A size far off the screen would only trouble GTK.
+    manifest.width = manifest.width.clamp(20, 4000);
+    manifest.height = manifest.height.clamp(20, 4000);
+    Panel {
+        folder,
+        manifest,
+        problem,
+    }
+}
+
+fn folder_name(folder: &Path) -> String {
+    let name = folder.file_name().unwrap_or_default();
+    name.to_string_lossy().into_owned()
 }
 
 fn manifest(folder: &Path) -> Result<Manifest, String> {
@@ -205,6 +212,11 @@ mod tests {
             // It is still there, to be opened and to say so.
             assert_eq!(panel.manifest.name, "clock");
         }
+        // Repaired while the list shows: the next opening sees it.
+        let folder = list(&root).remove(0).folder;
+        put(&root, "clock/panel.json", "{ \"width\": 200 }");
+        let panel = read(folder);
+        assert_eq!((panel.manifest.width, panel.problem), (200, None));
         // Glib panics on a NUL in a debug build, and it is legal in JSON.
         put(&root, "clock/panel.json", r#"{ "name": " a\u0000\nb " }"#);
         assert_eq!(list(&root).remove(0).manifest.name, "ab");

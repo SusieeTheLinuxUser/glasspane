@@ -428,7 +428,8 @@ impl Overlay {
             let o = self.clone();
             switch.connect_toggled(move |switch| {
                 if switch.is_active() {
-                    o.open_user_panel(&panel);
+                    // Read anew: the user may just have repaired its `panel.json`.
+                    o.open_user_panel(&panels::read(panel.folder.clone()));
                 } else {
                     o.user_panels.borrow_mut().remove(&panel.folder);
                 }
