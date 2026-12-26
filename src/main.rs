@@ -112,6 +112,34 @@ fn apply_position(column: &gtk::Box, position: HudPosition) {
     column.set_margin_end(end);
 }
 
+/// Where the HUD's column stands when it is too tall for the screen. GTK would
+/// cut off the top of a column at the bottom, and with it the info box and the
+/// list of the user's panels. So the top of `stack`, which holds the HUD, stays.
+fn hud_area(
+    column: &gtk::Box,
+    stack: &gtk::Box,
+    width: i32,
+    height: i32,
+) -> Option<gdk::Rectangle> {
+    let (min, natural) = column.preferred_size();
+    if column.valign() != gtk::Align::End || min.height() <= height {
+        return None;
+    }
+    let bottom = height.max(stack.preferred_size().0.height() + MARGIN);
+    let wide = natural.width().min(width).max(min.width());
+    let x = match column.halign() {
+        gtk::Align::Start => 0,
+        gtk::Align::End => width - wide,
+        _ => (width - wide) / 2,
+    };
+    Some(gdk::Rectangle::new(
+        x,
+        bottom - min.height(),
+        wide,
+        min.height(),
+    ))
+}
+
 /// Where the guides stand on a screen of this size: at the side, in the room
 /// the HUD leaves there. They must not reach over it, because a WebView takes
 /// the clicks on its transparent parts too.
@@ -994,9 +1022,15 @@ fn build(app: &gtk::Application) {
     let guides_left = matches!(position, HudPosition::TopRight | HudPosition::BottomRight);
     screen.add_overlay(&guides_page.view);
     let guides_view = guides_page.view.clone();
+    // Sorted to the end above.
+    let hud = user_columns[5].1.clone();
     screen.connect_get_child_position(move |screen, child| {
+        let (width, height) = (screen.width(), screen.height());
+        if child == hud.upcast_ref::<gtk::Widget>() {
+            return hud_area(&hud, &stack, width, height);
+        }
         (child == guides_view.upcast_ref::<gtk::Widget>())
-            .then(|| guides_area(screen.width(), screen.height(), position))
+            .then(|| guides_area(width, height, position))
     });
     window.set_child(Some(&screen));
 

@@ -3,8 +3,10 @@
 //! come from anywhere, so none is trusted: it gets the plain files of its own
 //! folder, never anything through a link. What its page may do is in `web.rs`.
 
+use std::ffi::OsStr;
 use std::fs::{self, FileType};
 use std::io::Read;
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
 use gtk4::glib;
@@ -100,10 +102,11 @@ fn manifest(folder: &Path) -> Result<Manifest, String> {
 /// The file a page asks for, by the path in its address ("/pictures/a%20b.png"):
 /// a plain file inside `folder`, else nothing.
 pub fn file(folder: &Path, path: &str) -> Option<PathBuf> {
-    let path = glib::Uri::unescape_string(path, None)?;
+    // As bytes: "%FF" is no text, and glib panics on that in a debug build.
+    let path = glib::Uri::unescape_bytes(path, None).ok()?;
     // An absolute path would replace the folder here, so look at what came out.
     // A path with a link or ".." in it is not the real path of anything.
-    let file = folder.join(path.strip_prefix('/')?);
+    let file = folder.join(OsStr::from_bytes(path.strip_prefix(b"/")?));
     let own = file.starts_with(folder) && file.canonicalize().is_ok_and(|real| real == file);
     (own && file.is_file()).then_some(file)
 }
@@ -251,6 +254,7 @@ mod tests {
             "/secret.txt",
             "/etc/passwd",
             "/index.html%00.png",
+            "/%FF.png",
             &format!("/{outside}"),
             &outside.replace('/', "%2f"),
             &format!("/{}", outside.replace('/', "%2F")),

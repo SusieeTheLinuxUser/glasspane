@@ -510,8 +510,14 @@ const USER_RULES: &str = "default-src 'none'; script-src 'self' 'unsafe-inline';
     worker-src 'none'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; \
     font-src 'self' data:";
 
-/// Kinds of input that open a window of their own.
-const POPUPS: [&str; 3] = ["InputTypeDate", "InputTypeDateTimeLocal", "DataListElement"];
+/// Parts of WebKit that open a window of their own.
+const POPUPS: [&str; 4] = [
+    "InputTypeDate",
+    "InputTypeDateTimeLocal",
+    "DataListElement",
+    // The bubble that says what is wrong in a form.
+    "InteractiveFormValidation",
+];
 
 /// A panel of the user's own while it is open. Its page can come from anywhere,
 /// so it gets data from Rust but has no way to send any. Dropping this takes it
@@ -567,7 +573,7 @@ impl UserPanel {
             settings.set_enable_webrtc(false);
             settings.set_enable_media_stream(false);
             settings.set_enable_fullscreen(false);
-            // These open a calendar or a list, see the drop-downs below.
+            // For the same reason as the drop-downs below.
             let features = webkit6::Settings::all_features();
             for feature in features
                 .iter()
@@ -710,6 +716,9 @@ impl UserPanel {
 
 impl Drop for UserPanel {
     fn drop(&mut self) {
+        // A page stuck in its own script would run on: the call it never answered
+        // keeps the view alive.
+        self.view.terminate_web_process();
         if let Some(column) = self.frame.parent().and_downcast::<gtk4::Box>() {
             column.remove(&self.frame);
         }

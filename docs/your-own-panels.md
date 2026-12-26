@@ -88,7 +88,7 @@ So trying a panel from somebody else is like opening a web page that has no inte
 ## When something is wrong
 
 - In place of the panel there is a message: a typo in `panel.json` (with its line), no `index.html`, the page crashed, used more than 500 MB of memory, or was stuck for 10 seconds. Repair it, untick the panel and tick it again.
-- Red text at the bottom of the panel is an error in your script, with the file and the line.
+- A red bar at the bottom of the panel is an error in your script, with the file and the line.
 - It is not in the list: it has to be a real folder right inside `panels`, not a link, and its name must not start with a dot.
 
 ## Leave the game its speed

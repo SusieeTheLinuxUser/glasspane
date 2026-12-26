@@ -94,7 +94,7 @@ A page can come from anywhere, so nothing in it is trusted. On 2026-12-26 a host
 | `may_open` | The page goes to another address and takes its data along. |
 | Cancelling downloads | `<a download>` starts one. |
 | Swallowing dialogs and choosers, no fullscreen | `alert()` stops the page, and a click can open a window or a file chooser. |
-| `POPUPS` off, no drop-downs | A calendar or a drop-down is a window of its own. It stays when Shift+F2 closes the overlay, and keeps the mouse and the keys from the game. |
+| `POPUPS` off, no drop-downs | A calendar, a drop-down or the bubble at a wrong form field is a window of its own. It stays when Shift+F2 closes the overlay, and keeps the mouse and the keys from the game. |
 | `set_can_focus(false)` | A text field in the page takes the keys. |
 | No script message handler | It could do what Glasspane's own pages do, like saving notes. |
 
