@@ -117,6 +117,12 @@ fn load(path: &Path) -> Option<glib::KeyFile> {
             eprintln!("glasspane: could not parse {}: {e}", path.display());
             Some(file)
         }
+        // glib already read the keys above a non-UTF-8 line. Keep those for
+        // this run; save_pinned_to still refuses to rewrite the file.
+        Err(e) if e.matches(glib::FileError::Inval) => {
+            eprintln!("glasspane: could not read {}: {e}", path.display());
+            Some(file)
+        }
         Err(e) => {
             eprintln!("glasspane: could not read {}: {e}", path.display());
             None
@@ -655,7 +661,7 @@ mod tests {
         let path = dir.join("config.ini");
         let bytes = b"[hud]\nposition = bottom-left\n; pozycja \xa5\n[display]\nmonitor = DP-1\n";
         std::fs::write(&path, bytes).unwrap();
-        assert_eq!(load_position_from(&path), HudPosition::TopCenter);
+        assert_eq!(load_position_from(&path), HudPosition::BottomLeft);
         assert!(save_pinned_to(&path, true).is_err());
         assert_eq!(std::fs::read(&path).unwrap(), bytes);
         assert!(!dir.join("config.ini.bak").exists());

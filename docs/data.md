@@ -33,7 +33,7 @@ In `$XDG_CONFIG_HOME/glasspane/`. A change made by hand counts from the next sta
 | `[hud] pinned` | `true` or `false`, written by Shift+F3 |
 
 - A comment line starts with `#` or `;`. glib's parser knows only `#`, so after a parse error the file is read again with `;` lines turned into `#` lines. A `;` inside a value stays: it separates list items.
-- A UTF-8 BOM at the start of the file is ignored. A file that is not UTF-8 is left alone: pinning does not save over it.
+- A UTF-8 BOM at the start of the file is ignored. If the file is not UTF-8 and cannot be parsed, the keys above the bad line still count for this run, and pinning does not save over the file.
 - After a typo the keys above the broken line still count. Pinning saves over such a file only after copying it to `config.ini.bak`.
 
 ## Saving files

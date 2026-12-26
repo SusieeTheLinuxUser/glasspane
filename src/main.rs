@@ -32,6 +32,7 @@ use std::time::Duration;
 use ashpd::desktop::global_shortcuts::{GlobalShortcuts, NewShortcut, Shortcut};
 use config::HudPosition;
 use futures_util::StreamExt;
+use gdk::prelude::DisplayExt;
 use gtk4::{self as gtk, cairo, gdk, glib, prelude::*};
 use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
 use webkit6::prelude::*;
@@ -338,6 +339,13 @@ impl Overlay {
         });
         set_input_region(&self.window, takes_input);
         self.update_window();
+    }
+
+    /// `apply()` only queues hiding the window. Flush so KWin gets that
+    /// before a notes save can stall the main loop and keep the keyboard.
+    fn give_input_back(&self) {
+        self.apply();
+        gtk4::prelude::WidgetExt::display(&self.window).flush();
     }
 
     /// Keeps the window on screen only while there is something to see. Left
@@ -1056,7 +1064,7 @@ fn build(app: &gtk::Application) {
             // save what the user typed so far (the page can no longer post).
             o.notes.set(false);
             o.notes_view.set_visible(false);
-            o.apply();
+            o.give_input_back();
             o.notes_store.borrow_mut().save_if_dirty();
             true
         });
@@ -1070,7 +1078,7 @@ fn build(app: &gtk::Application) {
             o.notes_failed.set(true);
             o.notes.set(false);
             o.notes_view.set_visible(false);
-            o.apply();
+            o.give_input_back();
             o.notes_store.borrow_mut().save_if_dirty();
         });
     // The notes page posts its edits through the script message handler (see
@@ -1181,7 +1189,7 @@ fn build(app: &gtk::Application) {
             }
             // Give the game its input back before a slow notes save can stall
             // the main loop, the same order as the notes failure handlers.
-            o.apply();
+            o.give_input_back();
             o.notes_store.borrow_mut().save_if_dirty();
             return glib::Propagation::Stop;
         }
@@ -1278,8 +1286,8 @@ fn bind_shortcuts(app: &gtk::Application, o: Rc<Overlay>, failed: Rc<Cell<bool>>
                         o.notes_last.replace(None);
                     }
                 }
-                o.apply();
                 if turning_on {
+                    o.apply();
                     // Focus the textarea so typing works without clicking first.
                     // Runs after the payload push above (evaluate_javascript
                     // calls run in order), so the pushed text is in place.
@@ -1287,6 +1295,7 @@ fn bind_shortcuts(app: &gtk::Application, o: Rc<Overlay>, failed: Rc<Cell<bool>>
                 } else {
                     // Give the game its input back before a slow notes save
                     // can stall the main loop.
+                    o.give_input_back();
                     o.notes_store.borrow_mut().save_if_dirty();
                 }
             }
