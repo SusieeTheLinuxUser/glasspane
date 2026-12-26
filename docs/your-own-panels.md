@@ -77,7 +77,7 @@ It cannot:
 
 - reach the internet or your home network. Copy what the page needs into its folder.
 - read any other file. Links (symlinks) in the folder do not work either, and neither does `fetch()`: put data into a script.
-- run a program, open a link or a window, download, or ask for your microphone, camera or files
+- run a program, open a link or a window, load itself again, download, or ask for your microphone, camera or files
 - see or change your notes, timers and guides
 - get your keyboard
 - open a drop-down (`<select>`) or a calendar: use buttons
@@ -87,7 +87,7 @@ So trying a panel from somebody else is like opening a web page that has no inte
 
 ## When something is wrong
 
-- In place of the panel there is a message: a typo in `panel.json` (with its line), no `index.html`, the page crashed, used more than 500 MB of memory, or got stuck: no answer for 10 seconds, or 1000 tries to open a link. Repair it, untick the panel and tick it again.
+- In place of the panel there is a message: a typo in `panel.json` (with its line), no `index.html`, the page crashed, used more than 500 MB of memory, or got stuck: no answer for 10 seconds, or 1000 tries to open a link or itself. Repair it, untick the panel and tick it again.
 - A red bar at the bottom of the panel is an error in your script, with the file and the line.
 - It is not in the list: it has to be a real folder right inside `panels`, not a link, and its name must not start with a dot.
 

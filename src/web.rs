@@ -551,6 +551,20 @@ pub fn limit_shared_memory() {
     webkit6::NetworkSession::set_memory_pressure_settings(&mut memory_limit());
 }
 
+/// The memory of the biggest process among `pid` and all that it started, in MB.
+fn biggest(pid: u32) -> u64 {
+    let read = |file: &str| {
+        let text = std::fs::read_to_string(format!("/proc/{pid}/{file}"));
+        text.unwrap_or_default()
+    };
+    let pages = read("statm").split(' ').nth(1).and_then(|n| n.parse().ok());
+    read(&format!("task/{pid}/children"))
+        .split_whitespace()
+        .filter_map(|child| child.parse().ok())
+        .map(biggest)
+        .fold(pages.unwrap_or(0) * 4 / 1024, u64::max)
+}
+
 impl UserPanel {
     pub fn new(panel: &panels::Panel) -> Rc<UserPanel> {
         let context = webkit6::WebContext::builder()
@@ -697,13 +711,15 @@ impl UserPanel {
         );
     }
 
-    /// Runs every 2 s, after a push. WebKit does not notice a page that is stuck
-    /// in its own script and keeps a CPU core busy, so after 10 s without an
-    /// answer it is ended here.
+    /// Runs every 2 s, after a push. A page that is stuck in its own script keeps
+    /// a CPU core busy, and WebKit neither notices that nor looks at its memory
+    /// meanwhile. So it is ended here: after 10 s without an answer, and sooner
+    /// when a process gets too big.
     pub fn tick(&self) {
         self.silent.set(self.silent.get() + 1);
-        if self.silent.get() > 5 && self.view.get_visible() {
-            self.view.terminate_web_process();
+        let late = self.silent.get();
+        if late > 5 || (late > 1 && biggest(std::process::id()) > 1000) {
+            self.fail("it was stuck and was stopped");
         }
     }
 
@@ -715,6 +731,8 @@ impl UserPanel {
         let text = timers::clean(&format!("{}: {why}", self.name));
         eprintln!("glasspane: a panel failed: {text}");
         self.view.set_visible(false);
+        // Out of sight its script would run on.
+        self.view.terminate_web_process();
         let label = gtk4::Label::new(Some(&text));
         label.add_css_class("panel");
         label.set_xalign(0.0);
@@ -770,6 +788,8 @@ fn locked_view(context: Option<&webkit6::WebContext>) -> webkit6::WebView {
     let view = builder.build();
     view.set_background_color(&gdk::RGBA::TRANSPARENT);
 
+    let once = context.is_some();
+    let opened = Cell::new(false);
     let refused = Cell::new(0);
     view.connect_decide_policy(move |view, decision, kind| {
         let uri = decision
@@ -779,7 +799,11 @@ fn locked_view(context: Option<&webkit6::WebContext>) -> webkit6::WebView {
             .and_then(|nav| nav.navigation_action())
             .and_then(|action| action.request())
             .and_then(|request| request.uri());
-        if may_open(page, kind, uri.as_deref()) {
+        // A page of the user's loads once. After that even its own address is
+        // refused and counted: asking for it in a loop fills the memory as well.
+        let again =
+            once && kind == webkit6::PolicyDecisionType::NavigationAction && opened.replace(true);
+        if !again && may_open(page, kind, uri.as_deref()) {
             decision.use_();
         } else {
             decision.ignore();
@@ -1614,5 +1638,25 @@ mod tests {
         );
         js("update = undefined");
         assert_eq!(js(&user_script(&user_data())), "0");
+    }
+
+    #[test]
+    fn the_biggest_process_can_be_a_grandchild() {
+        // `tail` keeps the 64 MB, because nobody takes them.
+        let mut parent = std::process::Command::new("sh")
+            .args([
+                "-c",
+                "(head -c 64M /dev/zero | tail -c 64M | sleep 9) & wait",
+            ])
+            .spawn()
+            .unwrap();
+        let found = (0..80).any(|_| {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            biggest(parent.id()) >= 64
+        });
+        parent.kill().unwrap();
+        parent.wait().unwrap();
+        assert!(found);
+        assert_eq!(biggest(parent.id()), 0);
     }
 }
