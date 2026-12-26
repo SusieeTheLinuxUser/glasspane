@@ -11,7 +11,7 @@ use gtk4::glib;
 use serde::Deserialize;
 
 use crate::config::HudPosition;
-use crate::guides;
+use crate::{guides, timers};
 
 /// Enough for any `panel.json`, and little enough to read at once.
 const MAX_BYTES: u64 = 64 * 1024;
@@ -66,8 +66,9 @@ pub fn list(root: &Path) -> Vec<Panel> {
                 Ok(manifest) => (manifest, None),
                 Err(problem) => (Manifest::default(), Some(problem)),
             };
-            if manifest.name.trim().is_empty() {
-                manifest.name = name.clone();
+            manifest.name = timers::clean(manifest.name.trim());
+            if manifest.name.is_empty() {
+                manifest.name = timers::clean(&name);
             }
             // A size far off the screen would only trouble GTK.
             manifest.width = manifest.width.clamp(20, 4000);
@@ -201,6 +202,9 @@ mod tests {
             // It is still there, to be opened and to say so.
             assert_eq!(panel.manifest.name, "clock");
         }
+        // Glib panics on a NUL in a debug build, and it is legal in JSON.
+        put(&root, "clock/panel.json", r#"{ "name": " a\u0000\nb " }"#);
+        assert_eq!(list(&root).remove(0).manifest.name, "ab");
         // One that never ends must not fill the memory.
         put(&root, "clock/panel.json", &" ".repeat(1 << 20));
         assert!(list(&root).remove(0).problem.is_some());

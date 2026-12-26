@@ -8,7 +8,7 @@ An in-game overlay for Linux, in the spirit of Overwolf. Press a hotkey and see-
 
 - Panels live in a Wayland layer-shell window above the game. Glasspane never injects into the game, so anti-cheat (EAC, BattlEye) has nothing to flag.
 - Clicks pass through to the game until you open the overlay with the hotkey.
-- Panels are small web pages (HTML/JS), so anyone can make one.
+- Panels are small web pages (HTML/JS), so anyone can make one: put a folder with an `index.html` into `~/.local/share/glasspane/panels/`, press **Shift+F2** and tick it. No building, no restart. Your panel gets the game, the play time and your gear to show. It cannot reach the internet, your other files or Glasspane's own panels. See [Make your own panel](docs/your-own-panels.md).
 - **Shift+F2** toggles the interactive panel (game, session, today/week totals); **Shift+F3** pins it as a click-through HUD; **Shift+F4** shows the stats panel; **Shift+F5** shows an editable notes panel; **Shift+F6** opens the timers; **Shift+F7** shows your guides.
 - Stats panel: per-game play totals (today / this week / all time) from `~/.local/share/glasspane/sessions.jsonl`, the five most recent sessions (game, duration, when you started), plus system info — clock, uptime, load, memory, CPU/GPU temperatures — read from `/sys` and `/proc` only (no FPS counter; that would need the game's pipeline).
 - Notes panel: **Shift+F5** opens a small editable text panel; the notes are saved to `~/.local/share/glasspane/notes.txt` every 30 s, when the panel is closed and on exit (atomic write, so a crash never tears the file).

@@ -92,5 +92,5 @@ So trying a panel from somebody else is like opening a web page that has no inte
 
 ## Leave the game its speed
 
-- An open panel takes about 45 MB of memory. One that is not ticked takes nothing.
+- An open panel takes about 60 MB of memory. One that is not ticked takes nothing.
 - The PC has to draw every change on top of the game. Change the page in `update` and leave out animations that never stop.

@@ -2,9 +2,11 @@
 
 For work on `src/web.rs`, `data/*.html` and the files behind each panel. The hard rules and Gotchas in [AGENTS.md](../AGENTS.md) come first; this is the rest.
 
-Top to bottom: "time's up", info box, timers, gear, stats, notes. The guides stand beside them.
+Top to bottom: "time's up", info box, the list of the user's own panels, timers, gear, stats, notes. The guides stand beside them, and the user's own panels where their `panel.json` says.
 
 ## Every page
+
+This is about Glasspane's own pages. The user's have [other rules](#the-users-own-panels-srcpanelsrs-webuserpanel).
 
 - The pages are built into the program and load as `about:blank`. `blank_view()` and the CSP in each page lock them down. Only `panel.html` may show pictures, and only `data:` ones, so the game's icon goes in as base64.
 - Rust sends one JSON object (`serde_json`, so any text is escaped) to `window.<name>.update()`. The name is `glasspane` for the info box, else `gear`, `stats`, `notes`, `timers` or `guides`.
@@ -21,6 +23,7 @@ Top to bottom: "time's up", info box, timers, gear, stats, notes. The guides sta
 | Gear, stats | Hidden for the rest of the run. |
 | Notes | The same. The game gets its input back first, then the notes are saved. |
 | Timers, guides | Closed. The next opening loads the page again. Countdowns run on. |
+| The user's own | A message in its place, until the user switches it off. |
 
 Timers and guides are a `web::Page`. The four older panels load their pages when Glasspane starts.
 
@@ -70,3 +73,32 @@ Timers and guides are a `web::Page`. The four older panels load their pages when
 - Folder and guide are read again every 2 s while the panel shows (about 4 ms, even for 1 MB), so edits show by themselves. The page remembers for the run how far each guide was scrolled.
 - The last game's guides stay when the game is gone, or a missed scan would close the guide somebody is reading.
 - The path in the hint "No guides yet" starts with `~`, so no user name shows on a stream. A data folder outside the home folder shows as `$XDG_DATA_HOME/glasspane/guides`.
+
+## The user's own panels: `src/panels.rs`, `web::UserPanel`
+
+What they are for the user: [your-own-panels.md](your-own-panels.md). A test compares its table of keys with `UserData`.
+
+- Each folder in `$XDG_DATA_HOME/glasspane/panels` is one. They are read every time Shift+F2 opens the overlay, so there is no reload button: a panel that is switched off and on starts anew from its files.
+- The switches are GTK widgets, so no page can press one. They never take the focus, or the Space of a jump would press one.
+- The files come through our own address, `glasspane://panel/`, and `panels::file` decides which. A path counts only if it is its own real path inside the folder. That leaves out `..`, links, pipes and folders.
+- Every open panel has its own `WebContext`, process and session. Switching it off drops the `UserPanel`, and that ends the process. So the handlers on its view hold weak references only.
+- `update(data)` runs every 2 s, changed or not. The answer shows that the page is still alive.
+
+A page can come from anywhere, so nothing in it is trusted. On 2026-12-26 a hostile page tried this in the virtual session, with a stand-in for the network. What got through without each lock:
+
+| Lock | Without it |
+|---|---|
+| `USER_RULES`, a CSP the page cannot change | Requests of every kind go out. |
+| `worker-src 'none'` in there | A worker starts without any CSP and fetches what it likes. |
+| The proxy that is not there | `<link rel="preconnect">` looks up a host and connects to it. No CSP stops that. |
+| `may_open` | The page goes to another address and takes its data along. |
+| Cancelling downloads | `<a download>` starts one. |
+| Swallowing dialogs and choosers, no fullscreen | `alert()` stops the page, and a click can open a window or a file chooser. |
+| `set_can_focus(false)` | A text field in the page takes the keys. |
+| No script message handler | It could do what Glasspane's own pages do, like saving notes. |
+
+WebRTC is off as well: it uses UDP, which passes by a proxy.
+
+- WebKit looks at the memory limit only every 30 s unless told otherwise. A page that eats memory takes gigabytes in that time.
+- `is-web-process-responsive` stays true for a page in an endless loop. `UserPanel::tick` counts the missing answers instead.
+- `console.log` does not reach the terminal, whatever the setting for it says. So `USER_ERRORS` shows the errors in the page.

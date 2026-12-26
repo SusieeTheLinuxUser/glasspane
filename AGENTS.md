@@ -17,6 +17,7 @@ Keep this file short: only what the next agent would get wrong without it. Delet
 
 - No remote URLs in a panel. Keep the CSP (`default-src 'none'`), the ephemeral network session and the blocked navigation. Text goes into a page as text (`textContent`), never as HTML.
 - Guides can come from anywhere, so they are untrusted: a name from the game or the page is only compared with what is in the folder, never joined to a path, and links in there are never followed.
+- The user's own panels can too. Their pages get data from Rust and must have no way to answer: never give them a message handler. Don't loosen a lock in `web::UserPanel` before reading [what each one stops](docs/panels.md#the-users-own-panels-srcpanelsrs-webuserpanel).
 - A file that could not be read is never saved over: play history, notes, timer presets, config.
 
 **On the owner's PC**
@@ -39,6 +40,7 @@ Keep this file short: only what the next agent would get wrong without it. Delet
 |---|---|
 | The window, modes, hotkeys, giving input back to the game, quitting | [docs/window.md](docs/window.md) |
 | Any panel or its HTML page, or a new one | [docs/panels.md](docs/panels.md) |
+| Panels the user adds, or what their pages get | [docs/your-own-panels.md](docs/your-own-panels.md), then [docs/panels.md](docs/panels.md) |
 | Game detection, play time, `config.ini`, saved files | [docs/data.md](docs/data.md) |
 | Trying a change; what was never tried in a real game | [docs/testing.md](docs/testing.md) |
 | Why something is the way it is | [docs/history.md](docs/history.md) |
@@ -54,6 +56,7 @@ Keep this file short: only what the next agent would get wrong without it. Delet
 - `src/gear.rs`: Rig Hub's status file. `src/sysinfo.rs`: uptime, load, memory, temperatures.
 - `src/notes.rs`: the notes, and the file store that `timers.json` uses too.
 - `src/timers.rs`, `src/guides.rs`: the data of these two panels.
+- `src/panels.rs`: the user's own panels: their folders, `panel.json`, and which files a page gets. `examples/panels/` has one to copy, and a test runs it.
 - `data/io.github.SusieeTheLinuxUser.Glasspane.desktop`: the portal ties the hotkeys to this app ID. Don't rename it.
 
 ## Decisions (don't "fix" these)
@@ -62,6 +65,7 @@ Keep this file short: only what the next agent would get wrong without it. Delet
 - GTK 4, gtk4-layer-shell and WebKitGTK 6 were picked over smithay-client-toolkit and wry ([why](docs/history.md)).
 - The app writes only `[hud] pinned` into `config.ini`. The other keys are set by hand.
 - Only the pinned HUD comes back after a restart. The other panels start closed, and running timers end with Glasspane.
+- The user's own panels have switches under Shift+F2 instead of a hotkey, because every global key is one less for the games ([why](docs/history.md)).
 - "Session" is the age of the game's process, sleep included. The totals leave sleep out.
 - "Time's up" takes no input, ignores `[hud] opacity` and stays until it is cleared. While it shows, the timers key only clears it, so it can't grab the mouse in a fight.
 

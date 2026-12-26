@@ -494,7 +494,7 @@ const USER_ERRORS: &str = "(function () {
     document.documentElement.append(box);
   }
   addEventListener('error', function (e) {
-    show(e.message + ' (' + e.filename.split('/').pop() + ', line ' + e.lineno + ')');
+    show(e.message + ' (' + String(e.filename).split('/').pop() + ', line ' + e.lineno + ')');
   });
   addEventListener('unhandledrejection', function (e) { show(String(e.reason)); });
 })();";
@@ -568,8 +568,8 @@ impl UserPanel {
         if let Some(session) = view.network_session() {
             // The rules let some requests through, `<link rel="preconnect">` for
             // one. Those end at a proxy that is not there.
-            let mut nowhere = webkit6::NetworkProxySettings::new(Some("http://127.0.0.1:1"), &[]);
-            session.set_proxy_settings(webkit6::NetworkProxyMode::Custom, Some(&mut nowhere));
+            let nowhere = webkit6::NetworkProxySettings::new(Some("http://127.0.0.1:1"), &[]);
+            session.set_proxy_settings(webkit6::NetworkProxyMode::Custom, Some(&nowhere));
             session.connect_download_started(|_, download| download.cancel());
         }
         // Nothing that asks the user for something, and no windows of WebKit.
@@ -673,9 +673,10 @@ impl UserPanel {
         if !self.view.get_visible() {
             return;
         }
-        eprintln!("glasspane: the panel \"{}\" failed: {why}", self.name);
+        let text = timers::clean(&format!("{}: {why}", self.name));
+        eprintln!("glasspane: a panel failed: {text}");
         self.view.set_visible(false);
-        let label = gtk4::Label::new(Some(&format!("{}: {why}", self.name)));
+        let label = gtk4::Label::new(Some(&text));
         label.add_css_class("panel");
         label.set_xalign(0.0);
         label.set_wrap(true);

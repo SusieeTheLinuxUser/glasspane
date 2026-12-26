@@ -40,7 +40,7 @@ struct Preset {
 }
 
 /// A name without control characters: glib panics on a NUL in debug builds.
-fn clean(name: &str) -> String {
+pub fn clean(name: &str) -> String {
     name.chars().filter(|c| !c.is_control()).collect()
 }
 
