@@ -80,6 +80,7 @@ It cannot:
 - run a program, open a link or a window, download, or ask for your microphone, camera or files
 - see or change your notes, timers and guides
 - get your keyboard
+- open a drop-down (`<select>`) or a calendar: use buttons
 - save anything. What it remembers is gone when you untick it.
 
 So trying a panel from somebody else is like opening a web page that has no internet: it runs code, but WebKit keeps that apart from your files.

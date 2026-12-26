@@ -510,6 +510,9 @@ const USER_RULES: &str = "default-src 'none'; script-src 'self' 'unsafe-inline';
     worker-src 'none'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; \
     font-src 'self' data:";
 
+/// Kinds of input that open a window of their own.
+const POPUPS: [&str; 3] = ["InputTypeDate", "InputTypeDateTimeLocal", "DataListElement"];
+
 /// A panel of the user's own while it is open. Its page can come from anywhere,
 /// so it gets data from Rust but has no way to send any. Dropping this takes it
 /// out of the window and ends its process.
@@ -564,6 +567,19 @@ impl UserPanel {
             settings.set_enable_webrtc(false);
             settings.set_enable_media_stream(false);
             settings.set_enable_fullscreen(false);
+            // These open a calendar or a list, see the drop-downs below.
+            let features = webkit6::Settings::all_features();
+            for feature in features
+                .iter()
+                .flat_map(|all| (0..all.length()).filter_map(|i| all.get(i)))
+            {
+                if feature
+                    .identifier()
+                    .is_some_and(|name| POPUPS.contains(&name.as_str()))
+                {
+                    settings.set_feature_enabled(&feature, false);
+                }
+            }
         }
         if let Some(session) = view.network_session() {
             // The rules let some requests through, `<link rel="preconnect">` for
@@ -581,6 +597,12 @@ impl UserPanel {
         view.connect_print(|_, _| true);
         view.connect_run_file_chooser(|_, _| true);
         view.connect_run_color_chooser(|_, _| true);
+        // A drop-down is a window of its own, and it kept the mouse and the keys
+        // when the overlay was closed over it.
+        view.connect_show_option_menu(|_, menu, _| {
+            menu.close();
+            true
+        });
         view.connect_context_menu(|_, _, _| true);
         if let Some(ucm) = view.user_content_manager() {
             ucm.add_script(&webkit6::UserScript::new(
