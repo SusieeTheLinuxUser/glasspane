@@ -91,7 +91,7 @@ So trying a panel from somebody else is like opening a web page that has no inte
 
 ## When something is wrong
 
-- In place of the panel there is a message: a typo in `panel.json` (with its line), no `index.html`, the page crashed, loaded itself again, used more than 500 MB of memory or of graphics memory, or got stuck: no answer for 10 seconds (sooner if it fills the memory), or 1000 tries to open a link or itself. Repair it, untick the panel and tick it again.
+- In place of the panel there is a message: a typo in `panel.json` (with its line), no `index.html`, the page crashed, loaded itself again, used more than 500 MB of memory or of graphics memory (if the graphics driver tells how much: AMD's and Intel's do), or got stuck: no answer for 10 seconds (sooner if it fills the memory), or 1000 tries to open a link or itself. Repair it, untick the panel and tick it again.
 - A red bar at the bottom of the panel is an error in your script, with the file and the line.
 - It is not in the list: it has to be a real folder right inside `panels`, not a link, and its name must not start with a dot.
 
