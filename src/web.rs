@@ -559,21 +559,62 @@ pub fn limit_shared_memory() {
     webkit6::NetworkSession::set_memory_pressure_settings(&mut memory_limit());
 }
 
+/// The processes that `pid` started and that still run.
+fn children(pid: u32) -> Vec<u32> {
+    let text = std::fs::read_to_string(format!("/proc/{pid}/task/{pid}/children"));
+    text.unwrap_or_default()
+        .split_whitespace()
+        .filter_map(|child| child.parse().ok())
+        .collect()
+}
+
 /// The memory of the biggest process among `pid` and all that it started, in MB.
 fn biggest(pid: u32) -> u64 {
-    let read = |file: &str| {
-        let text = std::fs::read_to_string(format!("/proc/{pid}/{file}"));
-        text.unwrap_or_default()
-    };
-    let own = read("status").lines().find_map(|line| {
+    let status = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap_or_default();
+    let own = status.lines().find_map(|line| {
         let size = line.strip_prefix("VmRSS:")?;
         size.split_whitespace().next()?.parse().ok()
     });
-    read(&format!("task/{pid}/children"))
-        .split_whitespace()
-        .filter_map(|child| child.parse().ok())
+    children(pid)
+        .into_iter()
         .map(biggest)
         .fold(own.unwrap_or(0) / 1024, u64::max)
+}
+
+/// What `pid` and all that it started hold on the graphics card, in MB. Zero if
+/// the driver does not tell.
+fn on_card(pid: u32) -> u64 {
+    let files = std::fs::read_dir(format!("/proc/{pid}/fdinfo"));
+    // The same client of the driver can be open several times.
+    let clients: std::collections::BTreeMap<u64, u64> = files
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|file| card_client(&std::fs::read_to_string(file.path()).ok()?))
+        .collect();
+    let started: u64 = children(pid).into_iter().map(on_card).sum();
+    clients.values().sum::<u64>() / (1 << 20) + started
+}
+
+/// The number of a client of the graphics driver and the bytes it holds, from a
+/// file in `/proc/PID/fdinfo`.
+fn card_client(fdinfo: &str) -> Option<(u64, u64)> {
+    let mut client = None;
+    let mut bytes = 0;
+    for (key, value) in fdinfo.lines().filter_map(|line| line.split_once(':')) {
+        let mut words = value.split_whitespace();
+        if key == "drm-client-id" {
+            client = words.next()?.parse().ok();
+        } else if key.starts_with("drm-total-") {
+            let size: u64 = words.next()?.parse().ok()?;
+            bytes += match words.next() {
+                Some("KiB") => size << 10,
+                Some("MiB") => size << 20,
+                _ => size,
+            };
+        }
+    }
+    Some((client?, bytes))
 }
 
 impl UserPanel {
@@ -617,12 +658,11 @@ impl UserPanel {
             settings.set_enable_webrtc(false);
             settings.set_enable_media_stream(false);
             settings.set_enable_fullscreen(false);
-            // These take memory on the graphics card, which the game needs, and no
-            // limit counts that. Not `HardwareAccelerationPolicy::Never`: it breaks
-            // see-through pages (docs/panels.md).
+            // The game needs the graphics card, and not every driver tells `on_card`
+            // what a page holds there. Not `HardwareAccelerationPolicy::Never`: it
+            // breaks see-through pages (docs/panels.md).
             settings.set_enable_webgl(false);
             settings.set_enable_2d_canvas_acceleration(false);
-            settings.set_enable_media(false);
             // For the same reason as the drop-downs below.
             let features = webkit6::Settings::all_features();
             for feature in features
@@ -712,15 +752,18 @@ impl UserPanel {
             }
         });
 
-        let weak = Rc::downgrade(&open);
-        glib::timeout_add_local(Duration::from_millis(500), move || {
-            weak.upgrade().is_some_and(|open| open.tick()).into()
-        });
-
+        let before = children(std::process::id());
         match &panel.problem {
             Some(problem) => open.fail(&format!("panel.json: {problem}")),
             None => open.view.load_uri(USER_PAGE),
         }
+        // `load_uri` has started the process of the page.
+        let mut own = children(std::process::id());
+        own.retain(|pid| !before.contains(pid));
+        let weak = Rc::downgrade(&open);
+        glib::timeout_add_local(Duration::from_millis(500), move || {
+            weak.upgrade().is_some_and(|open| open.tick(&own)).into()
+        });
         open
     }
 
@@ -734,10 +777,16 @@ impl UserPanel {
     /// its memory meanwhile. So it is ended here: after 10 s without an answer,
     /// and at the first one that is missing when a process gets too big. On a
     /// fast PC a loop can fill 3 GB in a second.
-    fn tick(&self) -> bool {
+    ///
+    /// WebKit does not count the graphics card either. So the processes of this
+    /// page, `own`, may hold as much there as in the normal memory, and no more.
+    fn tick(&self, own: &[u32]) -> bool {
         let late = self.silent.replace(self.silent.get() + 1);
         if late >= 20 || (late > 0 && biggest(std::process::id()) > 1000) {
             self.fail("it was stuck and was stopped");
+        }
+        if own.iter().map(|pid| on_card(*pid)).sum::<u64>() > 500 {
+            self.fail("it used too much memory and was stopped");
         }
         // Any question will do, as long as the page has to answer it itself.
         let silent = self.silent.clone();
@@ -1697,5 +1746,19 @@ mod tests {
         parent.wait().unwrap();
         assert!(found);
         assert_eq!(biggest(parent.id()), 0);
+    }
+
+    #[test]
+    fn the_graphics_driver_tells_what_a_process_holds() {
+        let amd = "pos:\t0\nflags:\t02100002\ndrm-driver:\tamdgpu\ndrm-client-id:\t97483\n\
+            drm-pdev:\t0000:03:00.0\ndrm-total-cpu:\t0\ndrm-shared-cpu:\t0\n\
+            drm-total-gtt:\t24592 KiB\ndrm-resident-gtt:\t24592 KiB\ndrm-total-vram:\t57 MiB\n\
+            drm-shared-vram:\t2080 KiB\ndrm-memory-vram:\t57 MiB\ndrm-total-gds:\t12\n";
+        let bytes = 24592 * 1024 + 57 * 1024 * 1024 + 12;
+        assert_eq!(card_client(amd), Some((97483, bytes)));
+        // Any other file that is open.
+        assert_eq!(card_client("pos:\t0\nflags:\t02\nno colon\n"), None);
+        // This process draws nothing.
+        assert_eq!(on_card(std::process::id()), 0);
     }
 }
