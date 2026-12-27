@@ -617,6 +617,12 @@ impl UserPanel {
             settings.set_enable_webrtc(false);
             settings.set_enable_media_stream(false);
             settings.set_enable_fullscreen(false);
+            // These take memory on the graphics card, which the game needs, and no
+            // limit counts that. Not `HardwareAccelerationPolicy::Never`: it breaks
+            // see-through pages (docs/panels.md).
+            settings.set_enable_webgl(false);
+            settings.set_enable_2d_canvas_acceleration(false);
+            settings.set_enable_media(false);
             // For the same reason as the drop-downs below.
             let features = webkit6::Settings::all_features();
             for feature in features
