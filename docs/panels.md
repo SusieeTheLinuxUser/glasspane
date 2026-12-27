@@ -49,7 +49,7 @@ Timers and guides are a `web::Page`. The four older panels load their pages when
 ## Notes: `src/notes.rs`, `notes.html`
 
 - The page sends every edit at once, so quitting right after typing loses nothing. The notes are saved every 30 s, when the panel closes and on quitting.
-- The page takes new text only while the text field doesn't have the focus, so a refresh can't disturb typing. Hiding the panel doesn't take the focus away. So opening it blurs the field, sends the stored text and then focuses the field.
+- The page takes new text only while the text field doesn't have the focus, so a refresh can't disturb typing. Hiding the panel doesn't take the focus away. So opening it blurs the field, sends the stored text and then focuses the field. If the page is still loading, that focus waits until it is ready.
 - Don't merge the two "can't save" states. `read_only`: Glasspane could not load the file or found it over 1 MiB, at the start or later. The file is left alone for the rest of the run, and the field is locked. `save_ok` false: also when a paste was too long and got dropped, or a save failed. That alone only shows the hint "not saving". The field stays editable, or nobody could delete the paste again.
 - What happens to the file itself: [data.md](data.md#saving-files).
 

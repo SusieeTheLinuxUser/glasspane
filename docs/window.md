@@ -16,7 +16,7 @@ For work on `src/main.rs`. The Gotchas in [AGENTS.md](../AGENTS.md) come first; 
 A hotkey changes its flag and calls `Overlay::apply()`, which works out the rest:
 
 - The panel with the info box and the gear shows while any of the first five is on.
-- `takes_input()` decides dimming, keyboard grab and input region together: interactive mode, notes or an open timers panel. The timers count only once their page is there, so input is never taken for an empty screen.
+- `takes_input()` decides dimming, keyboard grab and input region together: interactive mode, notes or an open timers panel. Notes and timers count only once their page is there, so input is never taken for an empty screen. Closing the notes hides the window and flushes that to the compositor before the notes are saved, so a slow disk cannot keep the keyboard.
 - `pinned_hud()` means pinned and not taking input. The boxes are lighter then.
 - The user's own panels have no flag. Turning on `interactive` lists them, each with a switch, and `user_panels` holds the open ones. They stay up like the guides, click-through.
 

@@ -965,6 +965,7 @@ mod tests {
         assert!(!html.contains("http://"));
         assert!(!html.contains("https://"));
         assert!(!html.contains("innerHTML"));
+        assert!(html.contains("<html lang=\"en\">"));
         // The box background alpha scales with the pushed opacity.
         assert!(html.contains("data.opacity"));
     }
@@ -1088,6 +1089,7 @@ mod tests {
         assert!(!html.contains("http://"));
         assert!(!html.contains("https://"));
         assert!(!html.contains("innerHTML"));
+        assert!(html.contains("<html lang=\"en\">"));
         // The box background alpha scales with the pushed opacity.
         assert!(html.contains("data.opacity"));
     }
@@ -1275,6 +1277,7 @@ mod tests {
         assert!(!html.contains("http://"));
         assert!(!html.contains("https://"));
         assert!(!html.contains("innerHTML"));
+        assert!(html.contains("<html lang=\"en\">"));
         // The box background alpha scales with the pushed opacity, and rows
         // past the 480 px view cap scroll inside #list.
         assert!(html.contains("data.opacity"));
@@ -1322,6 +1325,7 @@ mod tests {
             "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'\">"
         ));
         assert!(html.contains("<textarea"));
+        assert!(html.contains("aria-labelledby=\"notes-label\""));
         assert!(!html.contains("http://"));
         assert!(!html.contains("https://"));
         assert!(!html.contains("innerHTML"));
