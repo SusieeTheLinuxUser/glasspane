@@ -32,6 +32,7 @@ use std::time::Duration;
 use ashpd::desktop::global_shortcuts::{GlobalShortcuts, NewShortcut, Shortcut};
 use config::HudPosition;
 use futures_util::StreamExt;
+use gdk::prelude::DisplayExt;
 use gtk4::{self as gtk, cairo, gdk, glib, prelude::*};
 use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
 use webkit6::prelude::*;
@@ -340,6 +341,13 @@ impl Overlay {
         self.update_window();
     }
 
+    /// `apply()` only queues hiding the window. Flush so KWin gets that
+    /// before a notes save can stall the main loop and keep the keyboard.
+    fn give_input_back(&self) {
+        self.apply();
+        gtk4::prelude::WidgetExt::display(&self.window).flush();
+    }
+
     /// Keeps the window on screen only while there is something to see. Left
     /// up, it would lie over the game for nothing, and GTK skips a frame with
     /// nothing to draw: the closed panel would stay visible and keep the input.
@@ -436,7 +444,12 @@ impl Overlay {
 
     /// The mouse and keyboard belong to the overlay instead of the game.
     fn takes_input(&self) -> bool {
-        self.interactive.get() || self.notes.get() || self.timers_open()
+        self.interactive.get() || self.notes_open() || self.timers_open()
+    }
+
+    /// Only once the page is there: input is never taken for an empty screen.
+    fn notes_open(&self) -> bool {
+        self.notes.get() && self.notes_ready.get() && !self.notes_failed.get()
     }
 
     /// Only once the page is there: input is never taken for an empty screen.
@@ -500,6 +513,22 @@ impl Overlay {
     fn focus_timers(&self) {
         if self.timers_open() {
             self.timers_page.view.grab_focus();
+        }
+    }
+
+    /// Same for the notes: typing works without clicking first. Called when
+    /// the shortcut opens a page that is already there, and again if the
+    /// page finishes loading after the shortcut.
+    fn focus_notes(&self) {
+        if self.notes_open() {
+            self.notes_view.grab_focus();
+            self.notes_view.evaluate_javascript(
+                web::NOTES_FOCUS_SCRIPT,
+                None,
+                None,
+                None::<&gtk::gio::Cancellable>,
+                |_| {},
+            );
         }
     }
 
@@ -1020,6 +1049,7 @@ fn build(app: &gtk::Application) {
             // apply() shows the view only when the notes toggle is on and
             // pushes the current notes once the page can receive them.
             o.apply();
+            o.focus_notes();
         }
     });
     let o = overlay.clone();
@@ -1034,7 +1064,7 @@ fn build(app: &gtk::Application) {
             // save what the user typed so far (the page can no longer post).
             o.notes.set(false);
             o.notes_view.set_visible(false);
-            o.apply();
+            o.give_input_back();
             o.notes_store.borrow_mut().save_if_dirty();
             true
         });
@@ -1048,7 +1078,7 @@ fn build(app: &gtk::Application) {
             o.notes_failed.set(true);
             o.notes.set(false);
             o.notes_view.set_visible(false);
-            o.apply();
+            o.give_input_back();
             o.notes_store.borrow_mut().save_if_dirty();
         });
     // The notes page posts its edits through the script message handler (see
@@ -1150,15 +1180,17 @@ fn build(app: &gtk::Application) {
     keys.connect_key_pressed(move |_, key, _, _| {
         // Escape also leaves the notes and timers panels, so the keyboard grab
         // is never a trap.
-        if key == gdk::Key::Escape && o.takes_input() {
+        if key == gdk::Key::Escape && (o.takes_input() || o.notes.get()) {
             o.interactive.set(false);
             o.notes.set(false);
             // Leaving another panel must not clear a cue nobody has read yet.
             if o.timers.get() {
                 o.close_timers();
             }
+            // Give the game its input back before a slow notes save can stall
+            // the main loop, the same order as the notes failure handlers.
+            o.give_input_back();
             o.notes_store.borrow_mut().save_if_dirty();
-            o.apply();
             return glib::Propagation::Stop;
         }
         glib::Propagation::Proceed
@@ -1253,23 +1285,18 @@ fn bind_shortcuts(app: &gtk::Application, o: Rc<Overlay>, failed: Rc<Cell<bool>>
                         );
                         o.notes_last.replace(None);
                     }
-                } else {
-                    // Closing the panel saves the notes right away.
-                    o.notes_store.borrow_mut().save_if_dirty();
                 }
-                o.apply();
-                // Focus the textarea so typing works without clicking first.
-                // Runs after the payload push above (evaluate_javascript
-                // calls run in order), so the pushed text is in place.
-                if turning_on && o.notes_ready.get() && !o.notes_failed.get() {
-                    o.notes_view.grab_focus();
-                    o.notes_view.evaluate_javascript(
-                        web::NOTES_FOCUS_SCRIPT,
-                        None,
-                        None,
-                        None::<&gtk::gio::Cancellable>,
-                        |_| {},
-                    );
+                if turning_on {
+                    o.apply();
+                    // Focus the textarea so typing works without clicking first.
+                    // Runs after the payload push above (evaluate_javascript
+                    // calls run in order), so the pushed text is in place.
+                    o.focus_notes();
+                } else {
+                    // Give the game its input back before a slow notes save
+                    // can stall the main loop.
+                    o.give_input_back();
+                    o.notes_store.borrow_mut().save_if_dirty();
                 }
             }
             TIMERS_SHORTCUT_ID => {

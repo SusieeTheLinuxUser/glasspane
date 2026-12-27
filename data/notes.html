@@ -42,8 +42,8 @@ body.pinned #box { background: rgba(20, 20, 28, 0.6); }
 </head>
 <body>
 <div id="box">
-  <div id="head"><span>Notes</span><span id="hint">saved automatically</span></div>
-  <textarea id="notes-text" spellcheck="false"></textarea>
+  <div id="head"><span id="notes-label">Notes</span><span id="hint">saved automatically</span></div>
+  <textarea id="notes-text" spellcheck="false" aria-labelledby="notes-label"></textarea>
 </div>
 <script>
 var ta = document.getElementById('notes-text');
