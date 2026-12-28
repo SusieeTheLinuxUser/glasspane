@@ -20,11 +20,14 @@ mod gear;
 mod guides;
 mod history;
 mod notes;
+mod panels;
 mod sysinfo;
 mod timers;
 mod web;
 
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
+use std::path::PathBuf;
 use std::pin::pin;
 use std::rc::Rc;
 use std::time::Duration;
@@ -81,6 +84,8 @@ window.interactive {{ background: rgba(0, 0, 0, {}); }}
   animation: cue 600ms ease-in-out 9 alternate;
 }}
 @keyframes cue {{ from {{ opacity: 0.3; }} }}
+.below:not(:first-child) {{ margin-top: 10px; }}
+.above:not(:last-child) {{ margin-bottom: 10px; }}
 ",
         0.35 * opacity,
         0.88 * opacity,
@@ -88,9 +93,9 @@ window.interactive {{ background: rgba(0, 0, 0, {}); }}
     )
 }
 
-/// Places the box with the cue and the panel inside the full-size window per
+/// Places a column of panels inside the full-size window: the one with the HUD per
 /// the configured `[hud] position` (the window keeps all four edges anchored).
-fn apply_position(panel: &gtk::Box, position: HudPosition) {
+fn apply_position(column: &gtk::Box, position: HudPosition) {
     use HudPosition::*;
     let (halign, valign, top, bottom, start, end) = match position {
         TopCenter => (gtk::Align::Center, gtk::Align::Start, MARGIN, 0, 0, 0),
@@ -100,12 +105,40 @@ fn apply_position(panel: &gtk::Box, position: HudPosition) {
         BottomLeft => (gtk::Align::Start, gtk::Align::End, 0, MARGIN, MARGIN, 0),
         BottomRight => (gtk::Align::End, gtk::Align::End, 0, MARGIN, 0, MARGIN),
     };
-    panel.set_halign(halign);
-    panel.set_valign(valign);
-    panel.set_margin_top(top);
-    panel.set_margin_bottom(bottom);
-    panel.set_margin_start(start);
-    panel.set_margin_end(end);
+    column.set_halign(halign);
+    column.set_valign(valign);
+    column.set_margin_top(top);
+    column.set_margin_bottom(bottom);
+    column.set_margin_start(start);
+    column.set_margin_end(end);
+}
+
+/// Where the HUD's column stands when it is too tall for the screen. GTK would
+/// cut off the top of a column at the bottom, and with it the info box and the
+/// list of the user's panels. So the top of `stack`, which holds the HUD, stays.
+fn hud_area(
+    column: &gtk::Box,
+    stack: &gtk::Box,
+    width: i32,
+    height: i32,
+) -> Option<gdk::Rectangle> {
+    let (min, natural) = column.preferred_size();
+    if column.valign() != gtk::Align::End || min.height() <= height {
+        return None;
+    }
+    let bottom = height.max(stack.preferred_size().0.height() + MARGIN);
+    let wide = natural.width().min(width).max(min.width());
+    let x = match column.halign() {
+        gtk::Align::Start => 0,
+        gtk::Align::End => width - wide,
+        _ => (width - wide) / 2,
+    };
+    Some(gdk::Rectangle::new(
+        x,
+        bottom - min.height(),
+        wide,
+        min.height(),
+    ))
 }
 
 /// Where the guides stand on a screen of this size: at the side, in the room
@@ -286,6 +319,15 @@ struct Overlay {
     /// The interactive mode shortcut, for the hint in the guides panel; empty
     /// while it has no key.
     interactive_key: RefCell<String>,
+    /// "Your panels": the user's own ones, for the mouse in interactive mode.
+    user_list: gtk::ScrolledWindow,
+    /// In `user_list`: a title and a switch for each of them.
+    user_switches: gtk::Box,
+    /// Where they show: a column for every position.
+    user_columns: [(HudPosition, gtk::Box); 6],
+    /// Those that are switched on, by folder. Not persisted, and like the
+    /// guides they never ask for input.
+    user_panels: RefCell<HashMap<PathBuf, Rc<web::UserPanel>>>,
     /// HUD opacity from `[hud] opacity` (constant for the run).
     opacity: f64,
     /// Play history, updated on every detection and saved every 30 s.
@@ -296,13 +338,14 @@ impl Overlay {
     /// Derives everything from the flags: panel visible = interactive || pinned
     /// || stats || notes || timers; dimming + keyboard grab + full input region
     /// = interactive || notes || timers (the notes textarea and the form for a
-    /// new countdown must be typeable). The guides show beside the panel.
+    /// new countdown must be typeable). The guides and the user's own panels
+    /// show beside the panel.
     fn apply(&self) {
         let takes_input = self.takes_input();
         let pinned = self.pinned.get();
         let stats = self.stats.get();
         let notes = self.notes.get();
-        if takes_input || pinned || stats || self.guides.get() {
+        if takes_input || pinned || stats || self.guides.get() || self.user_panels_open() {
             self.refresh();
         }
         if takes_input {
@@ -321,6 +364,8 @@ impl Overlay {
             self.window.set_visible(false);
         }
         self.panel.set_visible(takes_input || pinned || stats);
+        self.user_list
+            .set_visible(self.interactive.get() && self.user_switches.first_child().is_some());
         // The stats and notes views follow their own toggles even while the
         // parent panel stays visible through pinned/interactive; they only
         // show once their page loaded and did not fail for good.
@@ -355,8 +400,72 @@ impl Overlay {
         self.window.set_visible(
             self.panel.get_visible()
                 || self.guides_page.view.get_visible()
+                || self.user_panels_open()
                 || self.cue.first_child().is_some(),
         );
+    }
+
+    fn user_panels_open(&self) -> bool {
+        !self.user_panels.borrow().is_empty()
+    }
+
+    /// Fills the list of the user's own panels. The folder is read anew every
+    /// time the overlay opens, so a new panel needs no restart.
+    fn list_user_panels(self: &Rc<Self>) {
+        let found = panels::list(&panels::root());
+        // One whose folder is gone gets no switch, so nothing else could close it.
+        self.user_panels
+            .borrow_mut()
+            .retain(|folder, _| found.iter().any(|panel| panel.folder == *folder));
+        while let Some(switch) = self.user_switches.first_child() {
+            self.user_switches.remove(&switch);
+        }
+        if !found.is_empty() {
+            let title = gtk::Label::new(Some("Your panels"));
+            title.set_xalign(0.0);
+            self.user_switches.append(&title);
+        }
+        for panel in found {
+            let name = gtk::Label::new(Some(&panel.manifest.name));
+            name.set_ellipsize(gtk::pango::EllipsizeMode::End);
+            let switch = gtk::CheckButton::new();
+            switch.set_child(Some(&name));
+            // For the mouse only: Space still belongs to a jump in the game.
+            switch.set_focusable(false);
+            switch.set_active(self.user_panels.borrow().contains_key(&panel.folder));
+            let o = self.clone();
+            switch.connect_toggled(move |switch| {
+                if switch.is_active() {
+                    // Read anew: the user may just have repaired its `panel.json`.
+                    o.open_user_panel(&panels::read(panel.folder.clone()));
+                } else {
+                    o.user_panels.borrow_mut().remove(&panel.folder);
+                }
+                o.apply();
+            });
+            self.user_switches.append(&switch);
+        }
+    }
+
+    fn open_user_panel(&self, panel: &panels::Panel) {
+        let open = web::UserPanel::new(panel);
+        for (position, column) in &self.user_columns {
+            if *position == panel.manifest.position {
+                // At its own width, also under a wider one.
+                open.frame.set_halign(column.halign());
+                // Away from the edge of the screen, so the HUD keeps its place there.
+                if column.valign() == gtk::Align::End {
+                    open.frame.add_css_class("above");
+                    column.prepend(&open.frame);
+                } else {
+                    open.frame.add_css_class("below");
+                    column.append(&open.frame);
+                }
+            }
+        }
+        self.user_panels
+            .borrow_mut()
+            .insert(panel.folder.clone(), open);
     }
 
     fn refresh(&self) {
@@ -440,6 +549,7 @@ impl Overlay {
         self.refresh_notes();
         self.refresh_timers();
         self.refresh_guides(detected.as_ref());
+        self.refresh_user_panels(detected.as_ref());
     }
 
     /// The mouse and keyboard belong to the overlay instead of the game.
@@ -507,6 +617,28 @@ impl Overlay {
             opacity: self.opacity,
             pinned: self.pinned_hud(),
         });
+    }
+
+    /// Hands the user's own panels what the info box and the gear show.
+    fn refresh_user_panels(&self, detected: Option<&game::Game>) {
+        if !self.user_panels_open() {
+            return;
+        }
+        let now = unix_now();
+        let now_local = local_date_time(now);
+        let history = self.history.borrow();
+        let since = |g: &game::Game, start| history.total_between(&g.name, g.app_id, start, now);
+        let data = web::UserData {
+            game: detected.map(|g| g.name.clone()),
+            session: detected.map(|g| g.elapsed_secs),
+            today: detected.map(|g| since(g, history::today_start(&now_local))),
+            week: detected.map(|g| since(g, history::week_start(&now_local))),
+            gear: gear::read_default().map(|status| status.rows),
+            opacity: self.opacity * if self.pinned_hud() { 0.6 } else { 0.88 },
+        };
+        for panel in self.user_panels.borrow().values() {
+            panel.push(&data);
+        }
     }
 
     /// Keyboard use of the open panel needs no click first.
@@ -860,6 +992,7 @@ fn build(app: &gtk::Application) {
     native.add_css_class("panel");
     native.append(&row);
 
+    web::limit_shared_memory();
     let web_view = web::new_panel_view();
     web_view.set_visible(false);
 
@@ -875,14 +1008,21 @@ fn build(app: &gtk::Application) {
     let timers_page = web::new_timers_page();
     let guides_page = web::new_guides_page();
 
+    // The list of the user's own panels stands right under the info box, where
+    // the other panels cannot push it off the screen.
+    let user_switches = gtk::Box::new(gtk::Orientation::Vertical, 2);
+    let user_list = gtk::ScrolledWindow::builder()
+        .child(&user_switches)
+        .css_classes(["panel"])
+        .hscrollbar_policy(gtk::PolicyType::Never)
+        .propagate_natural_height(true)
+        .max_content_height(200)
+        .build();
+
     panel.append(&native);
-    for view in [
-        &web_view,
-        &timers_page.view,
-        &gear_view,
-        &stats_view,
-        &notes_view,
-    ] {
+    panel.append(&web::framed(&web_view));
+    panel.append(&user_list);
+    for view in [&timers_page.view, &gear_view, &stats_view, &notes_view] {
         panel.append(&web::framed(view));
     }
     panel.set_visible(false);
@@ -891,14 +1031,37 @@ fn build(app: &gtk::Application) {
     stack.append(&cue);
     stack.append(&panel);
     let position = config::load_position();
-    apply_position(&stack, position);
+
+    // A column for every place on the screen. The HUD's own one comes last, so
+    // it lies over the others: no panel of the user's can cover the HUD, "time's
+    // up" or the list that switches it off.
+    let mut places = HudPosition::ALL;
+    places.sort_by_key(|place| *place == position);
+    let screen = gtk::Overlay::new();
+    let user_columns = places.map(|place| {
+        let column = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        apply_position(&column, place);
+        if place == position {
+            // At its own width, also beside a wider panel.
+            stack.set_halign(column.halign());
+            column.append(&stack);
+        }
+        screen.add_overlay(&column);
+        (place, column)
+    });
 
     let guides_left = matches!(position, HudPosition::TopRight | HudPosition::BottomRight);
-    let screen = gtk::Overlay::new();
-    screen.set_child(Some(&stack));
     screen.add_overlay(&guides_page.view);
-    screen.connect_get_child_position(move |screen, _| {
-        Some(guides_area(screen.width(), screen.height(), position))
+    let guides_view = guides_page.view.clone();
+    // Sorted to the end above.
+    let hud = user_columns[5].1.clone();
+    screen.connect_get_child_position(move |screen, child| {
+        let (width, height) = (screen.width(), screen.height());
+        if child == hud.upcast_ref::<gtk::Widget>() {
+            return hud_area(&hud, &stack, width, height);
+        }
+        (child == guides_view.upcast_ref::<gtk::Widget>())
+            .then(|| guides_area(width, height, position))
     });
     window.set_child(Some(&screen));
 
@@ -949,6 +1112,10 @@ fn build(app: &gtk::Application) {
         timers_store: RefCell::new(timers::Timers::open_default()),
         timers_key: RefCell::default(),
         interactive_key: RefCell::default(),
+        user_list,
+        user_switches,
+        user_columns,
+        user_panels: RefCell::default(),
     });
 
     // The native box stays until the HTML page finished loading; if the web
@@ -1207,7 +1374,7 @@ fn build(app: &gtk::Application) {
             &o.timers,
             &o.guides,
         ];
-        if flags.iter().any(|flag| flag.get()) {
+        if flags.iter().any(|flag| flag.get()) || o.user_panels_open() {
             o.refresh();
         }
         o.check_timers();
@@ -1246,6 +1413,9 @@ fn bind_shortcuts(app: &gtk::Application, o: Rc<Overlay>, failed: Rc<Cell<bool>>
         let dispatch = |id: &str| match id {
             SHORTCUT_ID => {
                 o.interactive.set(!o.interactive.get());
+                if o.interactive.get() {
+                    o.list_user_panels();
+                }
                 o.apply();
             }
             PIN_SHORTCUT_ID => {

@@ -88,7 +88,7 @@ fn list(root: &Path, game: &str) -> Vec<PathBuf> {
 /// The entries of `dir` that are themselves of the wanted type, by name. A link
 /// is neither a file nor a folder here, so it drops out before anything is
 /// opened, and so do pipes (opening one would wait forever) and devices.
-fn entries(dir: &Path, wanted: fn(&FileType) -> bool) -> Vec<PathBuf> {
+pub fn entries(dir: &Path, wanted: fn(&FileType) -> bool) -> Vec<PathBuf> {
     let mut found: Vec<PathBuf> = fs::read_dir(dir)
         .into_iter()
         .flatten()

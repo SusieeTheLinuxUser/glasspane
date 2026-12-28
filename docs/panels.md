@@ -2,9 +2,11 @@
 
 For work on `src/web.rs`, `data/*.html` and the files behind each panel. The hard rules and Gotchas in [AGENTS.md](../AGENTS.md) come first; this is the rest.
 
-Top to bottom: "time's up", info box, timers, gear, stats, notes. The guides stand beside them.
+Top to bottom: "time's up", info box, the list of the user's own panels, timers, gear, stats, notes. The guides stand beside them, and the user's own panels where their `panel.json` says.
 
 ## Every page
+
+This is about Glasspane's own pages. The user's have [other rules](#the-users-own-panels-srcpanelsrs-webuserpanel).
 
 - The pages are built into the program and load as `about:blank`. `blank_view()` and the CSP in each page lock them down. Only `panel.html` may show pictures, and only `data:` ones, so the game's icon goes in as base64.
 - Rust sends one JSON object (`serde_json`, so any text is escaped) to `window.<name>.update()`. The name is `glasspane` for the info box, else `gear`, `stats`, `notes`, `timers` or `guides`.
@@ -21,6 +23,7 @@ Top to bottom: "time's up", info box, timers, gear, stats, notes. The guides sta
 | Gear, stats | Hidden for the rest of the run. |
 | Notes | The same. The game gets its input back first, then the notes are saved. |
 | Timers, guides | Closed. The next opening loads the page again. Countdowns run on. |
+| The user's own | A message in its place, until the user switches it off. |
 
 Timers and guides are a `web::Page`. The four older panels load their pages when Glasspane starts.
 
@@ -70,3 +73,40 @@ Timers and guides are a `web::Page`. The four older panels load their pages when
 - Folder and guide are read again every 2 s while the panel shows (about 4 ms, even for 1 MB), so edits show by themselves. The page remembers for the run how far each guide was scrolled.
 - The last game's guides stay when the game is gone, or a missed scan would close the guide somebody is reading.
 - The path in the hint "No guides yet" starts with `~`, so no user name shows on a stream. A data folder outside the home folder shows as `$XDG_DATA_HOME/glasspane/guides`.
+
+## The user's own panels: `src/panels.rs`, `web::UserPanel`
+
+What they are for the user: [your-own-panels.md](your-own-panels.md). A test compares its table of keys with `UserData`.
+
+- Each folder in `$XDG_DATA_HOME/glasspane/panels` is one. They are read every time Shift+F2 opens the overlay, so there is no reload button: a panel that is switched off and on starts anew from its files.
+- The switches are GTK widgets, so no page can press one. They never take the focus, or the Space of a jump would press one.
+- The files come through our own address, `glasspane://panel/`, and `panels::file` decides which. A path counts only if it is its own real path inside the folder. That leaves out `..`, links, pipes and folders.
+- Every open panel has its own `WebContext`, process and session. Switching it off drops the `UserPanel`, and that ends the process. So the handlers on its view hold weak references only.
+- The page loads its data itself, every 2 s, changed or not: `USER_DATA` is a script that calls its `update(data)`.
+
+A page can come from anywhere, so nothing in it is trusted. On 2026-12-26 a hostile page tried this in the virtual session, with a stand-in for the network. What got through without each lock:
+
+| Lock | Without it |
+|---|---|
+| `USER_RULES`, a CSP the page cannot change | Requests of every kind go out. |
+| `worker-src 'none'` in there | A worker starts without any CSP and fetches what it likes. |
+| The proxy that is not there | `<link rel="preconnect">` looks up a host and connects to it. No CSP stops that. |
+| `may_open` | The page goes to another address and takes its data along. |
+| Cancelling downloads | `<a download>` starts one. |
+| Swallowing dialogs and choosers, no fullscreen | `alert()` stops the page, and a click can open a window or a file chooser. |
+| `POPUPS` off, no drop-downs | A calendar, a drop-down or the bubble at a wrong form field is a window of its own. It stays when Shift+F2 closes the overlay, and keeps the mouse and the keys from the game. |
+| `set_can_focus(false)` | A text field in the page takes the keys. |
+| No WebGL, no canvas on the graphics card | 20 WebGL textures or canvases of 4096×4096 take 1.3 GB on the graphics card, which the game needs, and WebKit's limit does not count that. In normal memory it stops such canvases after a second. |
+| The limit for the graphics card in `tick` | Page transitions of 20 huge elements take 1.3 GB there in two seconds. An image bitmap (`createImageBitmap`) of 4096×4096 takes 64 MB. |
+| No script message handler | It could do what Glasspane's own pages do, like saving notes. |
+| No `evaluate_javascript` | WebKit takes a script from Rust for a click of the user. While it runs, the page can write to the clipboard, and with enough callbacks it hits that moment. |
+
+WebRTC is off as well: it uses UDP, which passes by a proxy. There is no lock for the middle click: while the overlay takes input, it pastes what a page selects, also by script.
+
+- WebKit looks at the memory limit only every 30 s unless told otherwise. A page that eats memory takes gigabytes in that time.
+- The limit of a page counts its own process only. Blobs and databases are in the network process, which all pages share, so that has a limit too (`limit_shared_memory`). Every load that comes to nothing leaves a few KB in Glasspane itself. So a page of the user's loads once, and 1000 refused tries stop it, or fewer when the addresses are very long.
+- `HardwareAccelerationPolicy::Never` would keep a page off the graphics card for good. But then WebKitGTK 2.54.5 draws see-through pages wrong: a change wipes everything around it ([WebKit bug 324543](https://bugs.webkit.org/show_bug.cgi?id=324543)), and `document.startViewTransition()` crashes the page. Try it again with 2.56. On a PC where WebKit finds no OpenGL, that drawing fault is there without the setting.
+- What a page holds on the graphics card comes from `drm-total-*` in `/proc/PID/fdinfo`. AMD's and Intel's drivers write that. With one that does not, only WebGL and canvases are closed. WebKit does not say which process belongs to which panel, but it starts it inside `load_uri`: the child that is new after that call is the one.
+- Moves to a `#here` in the page have to stay allowed. When a script makes one, WebKit does not wait for our answer. When the user clicks, a no counts, so a test with scripts alone misses that. But `reload()`, a form, `pushState` or a frameset can turn the same address into a load. So a second `LoadEvent::Started` stops the page, and each move counts as a hundredth of a refused try.
+- `is-web-process-responsive` stays true for a page in an endless loop, and nobody looks at its memory meanwhile. So `UserPanel::tick` asks the page something twice a second and counts the missing answers. It has less patience when one of our processes is over 1 GB: a greedy loop fills up to 3 GB in a second.
+- `console.log` does not reach the terminal, whatever the setting for it says. So `USER_START` shows the errors in the page.

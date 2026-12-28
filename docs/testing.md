@@ -21,5 +21,5 @@ This is how the panels were tried on 2026-12-22, with KWin 6.8. The tool for it 
 ## What was tried where
 
 - In a real game on a real desktop: only the first version, in Deadlock on 2026-12-02. That was the box on Shift+F2.
-- In the virtual session: every panel, KDE's shortcut dialog, clicks and keys going back to the "game", a page that crashes, small screens.
+- In the virtual session: every panel, KDE's shortcut dialog, clicks and keys going back to the "game", a page that crashes, small screens, and panels of the user's own that are broken or hostile.
 - Never so far: today's panels in a real game, a real sleep and wake-up, the lock screen.

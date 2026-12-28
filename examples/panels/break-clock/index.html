@@ -1,0 +1,36 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Break clock</title>
+<style>
+body { margin: 0; font-family: system-ui, sans-serif; color: #f2f2f7; }
+#box { box-sizing: border-box; height: 100vh; padding: 12px 20px; border-radius: 12px; }
+#game, #note { font-size: 14px; line-height: 20px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+#time { font-size: 38px; line-height: 50px; font-weight: bold; }
+.late #time { color: #ffb84d; }
+</style>
+</head>
+<body>
+<div id="box">
+  <div id="game"></div>
+  <div id="time"></div>
+  <div id="note"></div>
+</div>
+<script>
+var BREAK_AFTER = 2 * 60 * 60; // two hours, in seconds
+
+// Glasspane calls this once the page has loaded, and then every 2 seconds.
+function update(data) {
+  var minutes = Math.floor(data.session / 60);
+  var late = data.session >= BREAK_AFTER;
+  document.getElementById('game').textContent = data.game || 'No game';
+  document.getElementById('time').textContent =
+    data.game ? Math.floor(minutes / 60) + 'h ' + minutes % 60 + 'm' : '–';
+  document.getElementById('note').textContent = late ? 'Time for a break' : 'in this session';
+  document.body.className = late ? 'late' : '';
+  document.getElementById('box').style.background = 'rgba(20, 20, 28, ' + data.opacity + ')';
+}
+</script>
+</body>
+</html>

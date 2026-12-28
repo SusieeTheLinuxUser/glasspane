@@ -12,6 +12,12 @@ Dated notes that still explain a choice or a guard in the code. Not a progress l
 
 **2026-12-02: play time as JSON lines, not SQLite.** No C code to compile, a person can read the file, and it stays tiny.
 
+**2026-12-26: a switch for each of the user's own panels, in the overlay.** Three ways to open them were weighed:
+
+- This one: no new hotkey, and each panel by itself. The price is one click more.
+- A hotkey that shows all of them: it takes one more key from every game, KDE asks the user about it, and it is all or nothing.
+- All of them whenever the HUD shows: the least code, but every panel would cost a web process all the time.
+
 ## Bugs behind the guards
 
 | Date | What went wrong | What guards it now |
