@@ -85,6 +85,7 @@ It cannot:
 - get your keyboard
 - open a drop-down (`<select>`) or a calendar: use buttons
 - use WebGL, `<video>` or `<audio>`
+- use page transitions (`startViewTransition`) or create image bitmaps with `createImageBitmap`
 - save anything. What it remembers is gone when you untick it.
 
 So trying a panel from somebody else is like opening a web page that has no internet: it runs code, but WebKit keeps that apart from your files. Like a web page it can change your clipboard when you click in it. While the overlay has your mouse, it can also change what a middle click pastes.
