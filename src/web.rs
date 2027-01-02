@@ -481,9 +481,19 @@ fn user_script(data: &UserData) -> String {
 /// loads `USER_DATA` every 2 s, by its full address because a page can have a
 /// `<base>`.
 const USER_START: &str = "(function () {
+  // Ask for error details on separate scripts while WebKit parses the page.
+  var scripts = new MutationObserver(function (changes) {
+    for (var change of changes) for (var node of change.addedNodes) {
+      if (node.tagName === 'SCRIPT' && node.src && !node.hasAttribute('crossorigin'))
+        node.crossOrigin = 'anonymous';
+    }
+  });
+  scripts.observe(document, { childList: true, subtree: true });
+  addEventListener('DOMContentLoaded', function () { scripts.disconnect(); });
   addEventListener('load', function ask() {
     setTimeout(ask, 2000);
     var script = document.createElement('script');
+    script.crossOrigin = 'anonymous';
     script.src = 'glasspane://panel/.data?' + Date.now();
     script.onload = script.onerror = function () { script.remove(); };
     document.documentElement.append(script);
@@ -516,7 +526,7 @@ const USER_DATA: &str = "/.data";
 /// without any rules.
 const USER_RULES: &str = "default-src 'none'; script-src 'self' 'unsafe-inline'; \
     worker-src 'none'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; \
-    font-src 'self' data:";
+    font-src 'self' data:; sandbox allow-scripts";
 
 /// Parts of WebKit that open a window of their own.
 const POPUPS: [&str; 4] = [
@@ -626,6 +636,24 @@ fn card_client(fdinfo: &str) -> Option<(u64, u64)> {
     Some((client?, total.unwrap_or(older)))
 }
 
+/// The sandbox gives the page an opaque origin. Allow anonymous script loads
+/// with error details only in this panel's private glasspane:// handler.
+fn panel_response(
+    request: &webkit6::URISchemeRequest,
+    stream: &impl IsA<gio::InputStream>,
+    mime: &str,
+) {
+    use webkit6::soup::{MessageHeaders, MessageHeadersType};
+
+    let headers = MessageHeaders::new(MessageHeadersType::Response);
+    headers.append("Access-Control-Allow-Origin", "*");
+    let response = webkit6::URISchemeResponse::new(stream, -1);
+    response.set_http_headers(headers);
+    response.set_content_type(mime);
+    response.set_status(200, None);
+    request.finish_with_response(&response);
+}
+
 impl UserPanel {
     pub fn new(panel: &panels::Panel) -> Rc<UserPanel> {
         let context = webkit6::WebContext::builder()
@@ -639,7 +667,7 @@ impl UserPanel {
             if path == USER_DATA {
                 let script = glib::Bytes::from_owned(latest.borrow().clone());
                 let stream = gio::MemoryInputStream::from_bytes(&script);
-                request.finish(&stream, -1, Some("text/javascript; charset=utf-8"));
+                panel_response(request, &stream, "text/javascript; charset=utf-8");
                 return;
             }
             let opened = panels::file(&folder, &path).and_then(|file| {
@@ -648,7 +676,7 @@ impl UserPanel {
                 Some((stream.ok()?, mime))
             });
             match opened {
-                Some((stream, mime)) => request.finish(&stream, -1, Some(&mime)),
+                Some((stream, mime)) => panel_response(request, &stream, &mime),
                 None => request.finish_error(&mut glib::Error::new(
                     gio::IOErrorEnum::NotFound,
                     &format!(
@@ -710,8 +738,8 @@ impl UserPanel {
         });
         view.connect_context_menu(|_, _, _| true);
         if let Some(ucm) = view.user_content_manager() {
-            // Reduce bursts before tick runs. WebKit skips the initial empty
-            // document of some frames, so keep the memory check (docs/panels.md).
+            // WebKit skips the initial document of some frames. The sandbox
+            // keeps the page from borrowing either function there between ticks.
             ucm.add_script(&webkit6::UserScript::new(
                 "delete Document.prototype.startViewTransition; \
                  delete Element.prototype.startViewTransition; \
@@ -1673,12 +1701,22 @@ mod tests {
                 // `data:` holds the whole picture or font itself.
                 let own = ["'none'", "'self'", "'unsafe-inline'"].contains(&source);
                 let picture = source == "data:" && ["img-src", "font-src"].contains(&kind);
-                assert!(own || picture, "{rule}");
+                let sandbox = kind == "sandbox" && source == "allow-scripts";
+                assert!(own || picture || sandbox, "{rule}");
             }
         }
         // Everything that is not named, and workers, which start without rules.
         assert!(USER_RULES.starts_with("default-src 'none';"));
         assert!(USER_RULES.contains("; worker-src 'none';"));
+    }
+
+    #[test]
+    fn user_panels_cannot_reach_into_frames() {
+        let sandbox: Vec<_> = USER_RULES
+            .split("; ")
+            .filter(|rule| rule.starts_with("sandbox"))
+            .collect();
+        assert_eq!(sandbox, ["sandbox allow-scripts"]);
     }
 
     fn user_data() -> UserData {
@@ -1734,12 +1772,14 @@ mod tests {
         // What runs in every page: it asks for the data again and again.
         js(
             "var handlers = {}, wait, shown = document.documentElement = node();
+            function MutationObserver(callback) { this.observe = function () {}; }
             function addEventListener(name, handler) { handlers[name] = handler; }
             setTimeout = function (run, ms) { wait = [run, ms]; };",
         );
         js(USER_START);
         js("handlers.load()");
         let data = format!("glasspane://panel{USER_DATA}?");
+        assert_eq!(js("shown.children[0].crossOrigin"), "anonymous");
         assert!(js("shown.children[0].src").starts_with(&data));
         js("shown.children = []; wait[0]()");
         assert_eq!(js("shown.children[0].tag + wait[1]"), "script2000");
