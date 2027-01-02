@@ -85,18 +85,20 @@ It cannot:
 - get your keyboard
 - open a drop-down (`<select>`) or a calendar: use buttons
 - use WebGL, `<video>` or `<audio>`
-- save anything. What it remembers is gone when you untick it.
+- show icons with `<use href="icons.svg#a">` from another file. Put the symbols in `index.html` and use `<use href="#a">`, or use `<img>` for a separate image.
+- read pixels back from a canvas after drawing an image loaded normally from its folder
+- use `localStorage` or save anything. What it remembers is gone when you untick it.
 
 So trying a panel from somebody else is like opening a web page that has no internet: it runs code, but WebKit keeps that apart from your files. Like a web page it can change your clipboard when you click in it. While the overlay has your mouse, it can also change what a middle click pastes.
 
 ## When something is wrong
 
 - In place of the panel there is a message: a typo in `panel.json` (with its line), no `index.html`, the page crashed, loaded itself again, used more than 500 MB of memory or of graphics memory (if the graphics driver tells how much: AMD's and Intel's do), or got stuck: no answer for 10 seconds (sooner if it fills the memory), or 1000 tries to open a link or itself. Repair it, untick the panel and tick it again.
-- A red bar at the bottom of the panel is an error in your script, with the file and the line.
+- A red bar at the bottom shows script errors. Glasspane asks for the message, file and line for script tags in your HTML, including `async` and `defer`. If your JavaScript creates a script, set `script.crossOrigin = "anonymous"` before setting `script.src` and adding it to the page. Otherwise you may see only “Script error.” and line 0.
 - It is not in the list: it has to be a real folder right inside `panels`, not a link, and its name must not start with a dot.
 
 ## Leave the game its speed
 
-- Avoid `startViewTransition` and `createImageBitmap`. Glasspane removes them at page start, but some iframes still expose them. Both can fill graphics memory before the next check. If the driver reports usage, Glasspane checks every half second and stops panels over 500 MB.
+- Glasspane removes `startViewTransition` and `createImageBitmap`. The sandbox also blocked access through frames in our WebKitGTK tests. Where the driver reports graphics memory, Glasspane checks every half second and stops panels over 500 MB. A short spike can still happen between checks.
 - An open panel takes about 60 MB of memory. One that is not ticked takes nothing.
 - The PC has to draw every change on top of the game. Change the page in `update` and leave out animations that never stop. One in a `<canvas>` costs more than in a browser: the processor draws it, because the game needs the graphics card.
