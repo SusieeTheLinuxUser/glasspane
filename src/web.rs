@@ -600,21 +600,30 @@ fn on_card(pid: u32) -> u64 {
 /// file in `/proc/PID/fdinfo`.
 fn card_client(fdinfo: &str) -> Option<(u64, u64)> {
     let mut client = None;
-    let mut bytes = 0;
+    let mut total = None;
+    let mut older = 0;
     for (key, value) in fdinfo.lines().filter_map(|line| line.split_once(':')) {
         let mut words = value.split_whitespace();
         if key == "drm-client-id" {
             client = words.next()?.parse().ok();
-        } else if key.starts_with("drm-total-") {
+        } else if key.starts_with("drm-total-cycles-") {
+            continue; // Intel xe reports engine clocks here.
+        } else if key.starts_with("drm-total-") || key.starts_with("drm-memory-") {
             let size: u64 = words.next()?.parse().ok()?;
-            bytes += match words.next() {
+            let size = match words.next() {
                 Some("KiB") => size << 10,
                 Some("MiB") => size << 20,
                 _ => size,
             };
+            if key.starts_with("drm-total-") {
+                *total.get_or_insert(0) += size;
+            } else {
+                older += size;
+            }
         }
     }
-    Some((client?, bytes))
+    // AMD before Linux 6.13 reports only drm-memory-*. Newer kernels write both.
+    Some((client?, total.unwrap_or(older)))
 }
 
 impl UserPanel {
@@ -701,6 +710,17 @@ impl UserPanel {
         });
         view.connect_context_menu(|_, _, _| true);
         if let Some(ucm) = view.user_content_manager() {
+            // Reduce bursts before tick runs. WebKit skips the initial empty
+            // document of some frames, so keep the memory check (docs/panels.md).
+            ucm.add_script(&webkit6::UserScript::new(
+                "delete Document.prototype.startViewTransition; \
+                 delete Element.prototype.startViewTransition; \
+                 delete window.createImageBitmap;",
+                webkit6::UserContentInjectedFrames::AllFrames,
+                webkit6::UserScriptInjectionTime::Start,
+                &[],
+                &[],
+            ));
             ucm.add_script(&webkit6::UserScript::new(
                 USER_START,
                 webkit6::UserContentInjectedFrames::TopFrame,
@@ -1756,6 +1776,21 @@ mod tests {
             drm-shared-vram:\t2080 KiB\ndrm-memory-vram:\t57 MiB\ndrm-total-gds:\t12\n";
         let bytes = 24592 * 1024 + 57 * 1024 * 1024 + 12;
         assert_eq!(card_client(amd), Some((97483, bytes)));
+
+        // Linux's xe_drm_client.c example, including a clock for each engine.
+        let xe = "drm-driver:\txe\ndrm-client-id:\t3\ndrm-total-gtt:\t192 KiB\n\
+            drm-total-vram0:\t23992 KiB\ndrm-total-cycles-rcs:\t7655183225\n\
+            drm-total-cycles-bcs:\t7655183225\ndrm-total-cycles-vcs:\t7655183225\n\
+            drm-total-cycles-vecs:\t7655183225\ndrm-total-cycles-ccs:\t7655183225\n";
+        assert_eq!(card_client(xe), Some((3, (192 + 23992) * 1024)));
+
+        let amd_612 = "drm-driver:\tamdgpu\ndrm-client-id:\t4\ndrm-memory-vram:\t1300 MiB\n\
+            drm-memory-gtt:\t2048 KiB\n";
+        assert_eq!(card_client(amd_612), Some((4, 1302 << 20)));
+        // A reported zero is still a total.
+        let zero = "drm-client-id:\t5\ndrm-memory-vram:\t1 MiB\ndrm-total-vram:\t0\n";
+        assert_eq!(card_client(zero), Some((5, 0)));
+
         // Any other file that is open.
         assert_eq!(card_client("pos:\t0\nflags:\t02\nno colon\n"), None);
         // This process draws nothing.

@@ -97,5 +97,6 @@ So trying a panel from somebody else is like opening a web page that has no inte
 
 ## Leave the game its speed
 
+- Avoid `startViewTransition` and `createImageBitmap`. Glasspane removes them at page start, but some iframes still expose them. Both can fill graphics memory before the next check. If the driver reports usage, Glasspane checks every half second and stops panels over 500 MB.
 - An open panel takes about 60 MB of memory. One that is not ticked takes nothing.
 - The PC has to draw every change on top of the game. Change the page in `update` and leave out animations that never stop. One in a `<canvas>` costs more than in a browser: the processor draws it, because the game needs the graphics card.
