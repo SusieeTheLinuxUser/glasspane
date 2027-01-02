@@ -85,6 +85,7 @@ It cannot:
 - get your keyboard
 - open a drop-down (`<select>`) or a calendar: use buttons
 - use WebGL, `<video>` or `<audio>`
+- show icons with `<use href="icons.svg#a">` from another file. Put the symbols in `index.html` and use `<use href="#a">`, or use `<img>` for a separate image.
 - read pixels back from a canvas after drawing an image loaded normally from its folder
 - use `localStorage` or save anything. What it remembers is gone when you untick it.
 

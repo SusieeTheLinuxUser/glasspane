@@ -484,8 +484,10 @@ const USER_START: &str = "(function () {
   // Ask for error details on separate scripts while WebKit parses the page.
   var scripts = new MutationObserver(function (changes) {
     for (var change of changes) for (var node of change.addedNodes) {
-      if (node.tagName === 'SCRIPT' && node.src && !node.hasAttribute('crossorigin'))
-        node.crossOrigin = 'anonymous';
+      var html = node.tagName === 'SCRIPT' && node.src;
+      var svg = node.tagName === 'script' && node.hasAttribute('href');
+      if ((html || svg) && node.getAttribute('crossorigin') !== 'anonymous')
+        node.setAttribute('crossorigin', 'anonymous');
     }
   });
   scripts.observe(document, { childList: true, subtree: true });
@@ -1772,11 +1774,25 @@ mod tests {
         // What runs in every page: it asks for the data again and again.
         js(
             "var handlers = {}, wait, shown = document.documentElement = node();
-            function MutationObserver(callback) { this.observe = function () {}; }
+            function MutationObserver(callback) { this.observe = () => handlers.scripts = callback; }
             function addEventListener(name, handler) { handlers[name] = handler; }
             setTimeout = function (run, ms) { wait = [run, ms]; };",
         );
         js(USER_START);
+        // A credentialed request would reject the panel's wildcard CORS header.
+        js("function external(tagName, mode) {
+                var script = node(tagName);
+                script.tagName = tagName;
+                if (tagName === 'SCRIPT') script.src = 'a.js';
+                script.crossorigin = mode;
+                script.getAttribute = function (name) { return this[name]; };
+                script.hasAttribute = function (name) { return name === 'href'; };
+                handlers.scripts([{ addedNodes: [script] }]);
+                return script.crossorigin;
+            }");
+        assert_eq!(js("external('SCRIPT')"), "anonymous");
+        assert_eq!(js("external('SCRIPT', 'use-credentials')"), "anonymous");
+        assert_eq!(js("external('script')"), "anonymous");
         js("handlers.load()");
         let data = format!("glasspane://panel{USER_DATA}?");
         assert_eq!(js("shown.children[0].crossOrigin"), "anonymous");
