@@ -710,8 +710,8 @@ impl UserPanel {
         });
         view.connect_context_menu(|_, _, _| true);
         if let Some(ucm) = view.user_content_manager() {
-            // Both can fill the card before tick runs. An empty iframe would
-            // give them back if we only removed them in the top frame.
+            // Reduce bursts before tick runs. WebKit skips the initial empty
+            // document of some frames, so keep the memory check (docs/panels.md).
             ucm.add_script(&webkit6::UserScript::new(
                 "delete Document.prototype.startViewTransition; \
                  delete Element.prototype.startViewTransition; \
